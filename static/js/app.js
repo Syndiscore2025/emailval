@@ -10,6 +10,16 @@ const state = {
 // Timer for fallback job-status polling when SSE fails
 let jobStatusPollTimerId = null;
 
+// Redirect to admin login when the API rejects the browser session (401)
+const originalFetch = window.fetch.bind(window);
+window.fetch = async function(...args) {
+    const response = await originalFetch(...args);
+    if (response.status === 401) {
+        window.location.href = '/admin/login?next=' + encodeURIComponent(window.location.pathname);
+    }
+    return response;
+};
+
 
 // Common email typos for suggestions
 const commonDomains = {

@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, Tuple
 from flask import request, jsonify
 from functools import wraps
 
+from modules.admin_auth import is_admin_logged_in
 from modules.json_store import json_file_lock, load_json_data, save_json_data_atomic
 from modules.runtime_state_backend import (
     get_runtime_state_table_name,
@@ -452,12 +453,16 @@ def require_api_key(func):
     """Decorator that enforces API key auth when enabled.
 
     If API_AUTH_ENABLED is false (default in development), the wrapped
-    endpoint behaves as usual without requiring a key.
+    endpoint behaves as usual without requiring a key. Requests from a
+    logged-in admin browser session are also allowed so the web UI works.
     """
 
     @wraps(func)
     def wrapper(*args, **kwargs):
         if not is_api_auth_enabled():
+            return func(*args, **kwargs)
+
+        if is_admin_logged_in():
             return func(*args, **kwargs)
 
         api_key = request.headers.get("X-API-Key")

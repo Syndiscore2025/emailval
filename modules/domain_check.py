@@ -12,6 +12,12 @@ from .utils import extract_domain
 # the same domain (e.g., gmail.com) while keeping behavior identical.
 _DOMAIN_CACHE: Dict[str, Dict[str, Any]] = {}
 
+# Shared resolver with short timeouts so slow DNS servers cannot stall workers
+_RESOLVER = dns.resolver.Resolver()
+_RESOLVER.timeout = 2.0
+_RESOLVER.lifetime = 3.0
+_RESOLVER.cache = dns.resolver.LRUCache()
+
 
 def validate_domain(email: str) -> Dict[str, Any]:
     """Validate email domain by checking DNS MX and A records with caching."""
@@ -39,7 +45,7 @@ def validate_domain(email: str) -> Dict[str, Any]:
 
     # Check for MX records
     try:
-        mx_answers = dns.resolver.resolve(domain, 'MX')
+        mx_answers = _RESOLVER.resolve(domain, 'MX')
         has_mx = True
         mx_records = [str(rdata.exchange) for rdata in mx_answers]
     except dns.resolver.NXDOMAIN:
@@ -57,7 +63,7 @@ def validate_domain(email: str) -> Dict[str, Any]:
     # Check for A records (fallback if no MX)
     if not has_mx:
         try:
-            a_answers = dns.resolver.resolve(domain, 'A')
+            _RESOLVER.resolve(domain, 'A')
             has_a = True
         except dns.resolver.NXDOMAIN:
             if "does not exist" not in str(errors):
@@ -67,9 +73,6 @@ def validate_domain(email: str) -> Dict[str, Any]:
         except dns.resolver.NoNameservers:
             if "No nameservers" not in str(errors):
                 errors.append(f"No nameservers available for domain {domain}")
-        except dns.exception.Timeout:
-            if "timeout" not in str(errors):
-                errors.append(f"DNS lookup timeout for domain {domain}")
         except dns.exception.Timeout:
             if "timeout" not in str(errors):
                 errors.append(f"DNS lookup timeout for domain {domain}")

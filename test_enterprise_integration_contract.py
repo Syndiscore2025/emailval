@@ -290,6 +290,25 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
         self.assertEqual(status_code, 401)
         self.assertIn('Use the X-API-Key header', response.get_json()['error'])
 
+    def test_admin_session_bypasses_api_key_requirement(self):
+        os.environ['API_AUTH_ENABLED'] = 'true'
+        flask_app = Flask(__name__)
+        flask_app.secret_key = 'test-secret'
+
+        @api_auth.require_api_key
+        def protected():
+            return 'ok', 200
+
+        with flask_app.test_request_context('/secure'):
+            response, status_code = protected()
+            self.assertEqual(status_code, 401)
+            self.assertEqual(response.get_json()['error'], 'Missing API key')
+
+        with flask_app.test_request_context('/secure'):
+            from flask import session
+            session['admin_logged_in'] = True
+            self.assertEqual(protected(), ('ok', 200))
+
     def test_api_key_manager_refreshes_before_write_across_instances(self):
         db_file = os.path.join(self.temp_dir.name, 'api_keys.json')
         first_manager = api_auth.APIKeyManager(db_file=db_file)
