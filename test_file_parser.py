@@ -7,16 +7,16 @@ from modules.file_parser import parse_csv, parse_file
 
 def test_csv_parsing():
     """Test CSV file parsing"""
-    
+
     print("Testing CSV File Parser")
     print("=" * 50)
-    
+
     # Test case 1: CSV with email column header
     csv_content_1 = """Name,Email,Phone
 John Doe,john@example.com,555-1234
 Jane Smith,jane@example.com,555-5678
 Bob Johnson,bob@test.com,555-9012"""
-    
+
     result = parse_csv(csv_content_1)
     emails_1 = [r['email'] for r in result['emails']]
     print(f"Test 1 - CSV with 'Email' header:")
@@ -86,36 +86,85 @@ Jane;jane@example.com;555-5678"""
     print(f"  Expected: 2 emails")
     assert len(result['emails']) == 2, f"Expected 2, got {len(result['emails'])}"
     print(f"  Status: ✓ PASS")
-    
+
     print("\n" + "=" * 50)
 
 
 def test_email_extraction():
     """Test email extraction from various formats"""
-    
+
     print("\nTesting Email Extraction from Text")
     print("=" * 50)
-    
+
     from modules.file_parser import extract_emails_from_text
-    
+
     text = """
     Contact us at support@example.com or sales@example.com
     For urgent matters: urgent@test.org
     Invalid: notanemail.com
     Another valid: info@company.co.uk
     """
-    
+
     emails = extract_emails_from_text(text)
     print(f"Text content: {text[:100]}...")
     print(f"Emails found: {len(emails)}")
     print(f"Emails: {emails}")
     print(f"Expected: 4 emails")
     print(f"Status: {'✓ PASS' if len(emails) == 4 else '✗ FAIL'}")
-    
+
     print("=" * 50)
+
+
+def _build_ods(rows_xml: str) -> bytes:
+    import io
+    import zipfile
+
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content'
+        ' xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+        ' xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"'
+        ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+        '<office:body><office:spreadsheet>'
+        f'<table:table table:name="Leads">{rows_xml}</table:table>'
+        '<table:table table:name="Other"><table:table-row><table:table-cell>'
+        '<text:p>ignored@other.com</text:p></table:table-cell></table:table-row></table:table>'
+        '</office:spreadsheet></office:body></office:document-content>'
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr('mimetype', 'application/vnd.oasis.opendocument.spreadsheet')
+        archive.writestr('content.xml', content)
+    return buffer.getvalue()
+
+
+def test_ods_parsing():
+    """ODS files are parsed from the first sheet, honouring repeated cells and links."""
+    def cell(text, repeat=1):
+        attr = f' table:number-columns-repeated="{repeat}"' if repeat > 1 else ''
+        return f'<table:table-cell{attr}><text:p>{text}</text:p></table:table-cell>'
+
+    rows_xml = (
+        '<table:table-row>' + cell('Name') + cell('', 2) + cell('Email') + '</table:table-row>'
+        '<table:table-row>' + cell('Jane') + cell('', 2) + cell('jane@example.com') + '</table:table-row>'
+        '<table:table-row>' + cell('Bob') + cell('', 2)
+        + '<table:table-cell><text:p><text:a>bob@test.com</text:a></text:p></table:table-cell>'
+        '</table:table-row>'
+        '<table:table-row table:number-rows-repeated="1048000">'
+        '<table:table-cell table:number-columns-repeated="16384"/></table:table-row>'
+    )
+
+    result = parse_file(_build_ods(rows_xml), 'leads.ods')
+
+    assert result['errors'] == []
+    assert [e['email'] for e in result['emails']] == ['jane@example.com', 'bob@test.com']
+    assert result['emails'][0]['source']['extraction_method'] == 'column_mapping'
+    assert result['summary']['file_info']['file_type'] == 'ods'
+    assert result['summary']['file_info']['total_rows'] == 3
 
 
 if __name__ == "__main__":
     test_csv_parsing()
     test_email_extraction()
+    test_ods_parsing()
 

@@ -436,6 +436,12 @@ async function uploadFiles() {
                 // long-running jobs can finish even if the SSE connection drops.
                 startJobStatusPolling(jobId, data);
             };
+        } else if (!data.total_emails_found) {
+            hideProgress();
+            const reasons = (data.errors && data.errors.length)
+                ? data.errors.join('; ')
+                : 'No email addresses were found in the uploaded file(s).';
+            showError('Nothing to validate: ' + reasons);
         } else {
             // No job tracking, show completion immediately
             console.log('[UPLOAD] No job_id, showing results immediately');

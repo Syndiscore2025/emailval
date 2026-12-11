@@ -1,11 +1,13 @@
 """
 File Parser Module
-Handles CSV, XLS/XLSX, and PDF file parsing with dynamic email extraction
+Handles CSV, XLS/XLSX, ODS, and PDF file parsing with dynamic email extraction
 """
 import csv
 import io
 import itertools
 import re
+import zipfile
+from xml.etree import ElementTree
 from typing import List, Dict, Any, BinaryIO, Union
 from difflib import SequenceMatcher
 from .utils import is_email_like, deduplicate_emails, normalize_email
@@ -816,6 +818,93 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
     }
 
 
+_ODS_TABLE_NS = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+_ODS_TABLE = f"{{{_ODS_TABLE_NS}}}table"
+_ODS_ROW = f"{{{_ODS_TABLE_NS}}}table-row"
+_ODS_CELLS = (f"{{{_ODS_TABLE_NS}}}table-cell", f"{{{_ODS_TABLE_NS}}}covered-table-cell")
+_ODS_COLS_REPEATED = f"{{{_ODS_TABLE_NS}}}number-columns-repeated"
+_ODS_ROWS_REPEATED = f"{{{_ODS_TABLE_NS}}}number-rows-repeated"
+_ODS_MAX_REPEAT = 1000
+
+
+def _read_ods_rows(file_content: bytes) -> List[List[str]]:
+    """Stream rows of the first sheet of an OpenDocument spreadsheet (.ods)."""
+    rows: List[List[str]] = []
+    with zipfile.ZipFile(io.BytesIO(file_content)) as archive:
+        with archive.open("content.xml") as content:
+            for event, elem in ElementTree.iterparse(content, events=("end",)):
+                if elem.tag == _ODS_ROW:
+                    row: List[str] = []
+                    for cell in elem:
+                        if cell.tag not in _ODS_CELLS:
+                            continue
+                        text = "\n".join("".join(p.itertext()) for p in cell)
+                        repeat = min(int(cell.get(_ODS_COLS_REPEATED, "1")), _ODS_MAX_REPEAT)
+                        row.extend([text] * repeat)
+                    while row and not row[-1]:
+                        row.pop()
+                    if row:
+                        repeat = min(int(elem.get(_ODS_ROWS_REPEATED, "1")), _ODS_MAX_REPEAT)
+                        rows.extend([row] * repeat)
+                    elem.clear()
+                elif elem.tag == _ODS_TABLE:
+                    break
+    return rows
+
+
+def parse_ods(file_content: bytes, filename: str = "") -> Dict[str, Any]:
+    """Parse an OpenDocument spreadsheet (.ods) and extract email addresses."""
+    errors = []
+    extraction_methods = {"column_mapping": 0, "full_scan": 0, "at_symbol_scan": 0}
+    total_rows = 0
+    unique_results: List[Dict[str, Any]] = []
+
+    try:
+        rows = _read_ods_rows(file_content)
+        total_rows = len(rows)
+        result = _extract_emails_from_rows(rows, filename)
+        extraction_methods = result["extraction_methods"]
+
+        seen_emails = set()
+        for item in result["emails"]:
+            if item["email"] not in seen_emails:
+                seen_emails.add(item["email"])
+                unique_results.append(item)
+    except Exception as e:
+        errors.append(f"ODS parsing error: {str(e)}")
+
+    processed_rows = total_rows - 1 if total_rows > 0 else 0
+    emails_extracted = len(unique_results)
+    avg_confidence = sum(r["confidence"] for r in unique_results) / emails_extracted if emails_extracted else 0
+    completeness = (emails_extracted / processed_rows * 100) if processed_rows > 0 else 0
+
+    return {
+        "emails": unique_results,
+        "summary": {
+            "file_info": {
+                "filename": filename,
+                "file_type": "ods",
+                "total_rows": total_rows,
+                "processed_rows": processed_rows
+            },
+            "extraction_stats": {
+                "emails_extracted": emails_extracted,
+                "extraction_methods": extraction_methods,
+                "average_confidence": round(avg_confidence, 1)
+            },
+            "quality_metrics": {
+                "completeness": round(completeness, 1),
+                "confidence_distribution": {
+                    "high (90-100)": sum(1 for r in unique_results if r["confidence"] >= 90),
+                    "medium (70-89)": sum(1 for r in unique_results if 70 <= r["confidence"] < 90),
+                    "low (0-69)": sum(1 for r in unique_results if r["confidence"] < 70)
+                }
+            }
+        },
+        "errors": errors
+    }
+
+
 def parse_pdf(file_content: bytes, filename: str = "") -> Dict[str, Any]:
     """
     Parse PDF file and extract email addresses from text with enhanced metadata
@@ -952,6 +1041,8 @@ def parse_file(file_content: bytes, filename: str) -> Dict[str, Any]:
         return parse_csv(file_content, filename)
     elif filename_lower.endswith(('.xls', '.xlsx')):
         return parse_excel(file_content, filename)
+    elif filename_lower.endswith('.ods'):
+        return parse_ods(file_content, filename)
     elif filename_lower.endswith('.pdf'):
         return parse_pdf(file_content, filename)
     else:

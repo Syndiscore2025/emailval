@@ -500,7 +500,7 @@ app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', DEFAULT_SECRET_KEY)
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=24)
 app.config['START_TIME'] = time.time()
 app.config['UPLOAD_FOLDER'] = 'uploads'
-app.config['ALLOWED_EXTENSIONS'] = {'csv', 'xls', 'xlsx', 'pdf'}
+app.config['ALLOWED_EXTENSIONS'] = {'csv', 'xls', 'xlsx', 'ods', 'pdf'}
 app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0 if os.getenv("ENVIRONMENT", "production").lower() != "production" else 3600
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
@@ -2339,7 +2339,7 @@ def upload_file():
     Upload and parse single or multiple files to extract and validate emails
 
     Form data:
-    - files[]: One or more CSV, XLS, XLSX, or PDF files
+    - files[]: One or more CSV, XLS, XLSX, ODS, or PDF files
     - validate: "true" to validate extracted emails (optional)
     - include_smtp: "true" to include SMTP checks (optional)
     - batch_size: Number of emails to process per batch (default: 1000)
