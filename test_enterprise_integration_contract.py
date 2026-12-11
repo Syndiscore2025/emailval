@@ -374,8 +374,69 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
         job = job_tracker.get_job(job_id)
         self.assertEqual(job['status'], 'completed')
         self.assertEqual(job['validated_count'], 50)
-        self.assertEqual(job['valid_count'], 25)
+        self.assertEqual(job['valid_count'], 20)
+        self.assertEqual(job['invalid_count'], 30)
         self.assertEqual(job['disposable_count'], 5)
+
+    def test_tracker_sends_invalid_disposable_and_role_based_to_dispose_bucket(self):
+        tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
+
+        def result(email, valid, disposable=False, role=False):
+            return {'email': email, 'valid': valid,
+                    'checks': {'type': {'is_disposable': disposable, 'is_role_based': role}}}
+
+        results = [
+            result('good@example.com', True),
+            result('bad@nowhere.invalid', False),
+            result('temp@mailinator.com', True, disposable=True),
+            result('info@example.com', True, role=True),
+        ]
+        tracker.track_emails([r['email'] for r in results], results)
+
+        records = tracker.data['emails']
+        self.assertEqual(records['good@example.com']['status'], 'valid')
+        self.assertEqual(
+            {e: (records[e]['status'], records[e]['dispose_reason']) for e in list(records)[1:]},
+            {
+                'bad@nowhere.invalid': ('disposable', 'invalid'),
+                'temp@mailinator.com': ('disposable', 'disposable'),
+                'info@example.com': ('disposable', 'role_based'),
+            },
+        )
+
+    def test_crm_responses_never_include_bad_emails_or_records(self):
+        def result(email, valid, role=False, disposable=False):
+            return {'email': email, 'valid': valid, 'errors': [],
+                    'checks': {'type': {'is_disposable': disposable, 'is_role_based': role}}}
+
+        results = [
+            result('alice@acme.com', True),
+            result('info@acme.com', True, role=True),
+            result('bob@nowhere.invalid', False),
+            result('temp@mailinator.com', True, disposable=True),
+        ]
+        crm_context = [
+            {'record_id': 'rec_1', 'emails': ['alice@acme.com', 'info@acme.com']},
+            {'record_id': 'rec_2', 'email': 'bob@nowhere.invalid'},
+            {'record_id': 'rec_3', 'email': 'temp@mailinator.com'},
+        ]
+
+        segregated = build_segregated_crm_response(
+            results, crm_context, include_role_based_in_clean=True,
+        )
+        self.assertEqual([r['email'] for r in segregated['lists']['clean']], ['alice@acme.com'])
+        for bucket in ('invalid', 'disposable', 'role_based'):
+            self.assertEqual(segregated['lists'][bucket], [])
+        self.assertEqual(segregated['summary']['removed'], 3)
+        self.assertEqual(list(segregated['records_by_id']), ['rec_1'])
+        self.assertEqual(
+            [e['email'] for e in segregated['records_by_id']['rec_1']['email_results']],
+            ['alice@acme.com'],
+        )
+
+        standard = build_crm_response(results, crm_context)
+        self.assertEqual([r['email'] for r in standard['records']], ['alice@acme.com'])
+        self.assertEqual(standard['summary']['removed'], 3)
 
     def test_api_key_manager_refreshes_before_write_across_instances(self):
         db_file = os.path.join(self.temp_dir.name, 'api_keys.json')

@@ -33,7 +33,6 @@
                 <select id="status-filter" onchange="filterEmails()">
                     <option value="">All Status</option>
                     <option value="valid">Valid</option>
-                    <option value="invalid">Invalid</option>
                     <option value="disposable">Disposable</option>
                     <option value="catchall">Catch-All</option>
                 </select>
@@ -44,7 +43,6 @@
                     <option value="role">Role-based</option>
                     <option value="disposable">Disposable</option>
                 </select>
-                <button id="reverify-all-btn" class="btn-secondary" onclick="reverifyAllInvalid()">Re-verify All Invalid</button>
                 <button id="delete-all-disposable-btn" class="btn-danger" onclick="deleteAllDisposable()">Delete All Disposable</button>
                 <button class="btn-primary" onclick="exportEmails()">Export CSV</button>
             </div>
@@ -60,7 +58,6 @@
         <div class="stats-bar">
             <span>Total: <strong id="total-count">0</strong></span>
             <span>Valid: <strong id="valid-count">0</strong></span>
-            <span>Invalid: <strong id="invalid-count">0</strong></span>
             <span>Disposable: <strong id="disposable-count">0</strong></span>
             <span>Catch-All: <strong id="catchall-count">0</strong></span>
             <span>Showing: <strong id="showing-count">0</strong></span>

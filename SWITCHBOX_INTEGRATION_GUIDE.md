@@ -358,20 +358,20 @@ def upload_and_poll_multi_email(leads: list[dict]) -> dict:
 
 ## Results Format
 
-After a bulk upload completes, results are segregated by disposition:
+After a bulk upload completes, results are segregated by disposition.
+
+Invalid, disposable, and role-based emails are **never returned**: they are counted in `summary` (and totalled in `summary.removed`) but their lists are always empty, and CRM records left with no usable email are omitted from `records_by_id` and `records`. `include_role_based_in_clean` is ignored.
 
 ```json
 {
   "upload_id": "upl_abc123",
   "event": "validation.completed",
-  "summary": { "total": 100, "clean": 80, "catchall": 6, "invalid": 10, "disposable": 2, "role_based": 2, "valid": 88, "record_count": 50 },
+  "summary": { "total": 100, "clean": 80, "catchall": 6, "invalid": 10, "disposable": 2, "role_based": 2, "valid": 88, "record_count": 50, "removed": 14 },
   "lists": {
     "clean": [
       { "crm_record_id": "rec_001", "email": "alice@acme.com", "status": "valid", "is_catchall": false }
     ],
-    "invalid": [
-      { "crm_record_id": "rec_042", "email": "bad@nowhere.xyz", "status": "invalid", "errors": ["domain_not_found"] }
-    ],
+    "invalid": [],
     "catchall": [],
     "disposable": [],
     "role_based": []

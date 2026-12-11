@@ -395,7 +395,7 @@ async function uploadFiles() {
                         const validCount = progress.valid_count || 0;
                         const invalidCount = progress.invalid_count || 0;
 
-                        showSuccess(`Upload complete! Found ${totalEmails} emails (${newEmails} new, ${validCount} valid, ${invalidCount} invalid)`);
+                        showSuccess(`Upload complete! Found ${totalEmails} emails (${newEmails} new, ${validCount} clean, ${invalidCount} sent to dispose)`);
                     }, 500);
                 } else {
                     // Update progress bar with real-time stats
@@ -647,11 +647,11 @@ function displayBulkResults(data) {
                 </div>
                 <div class="stat-card">
                     <div class="stat-value valid">${summary.valid || 0}</div>
-                    <div class="stat-label">Valid</div>
+                    <div class="stat-label">Clean</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-value invalid">${summary.invalid || 0}</div>
-                    <div class="stat-label">Invalid</div>
+                    <div class="stat-label">Sent to Dispose</div>
                 </div>
                 ${(summary.disposable || 0) > 0 ? `
                 <div class="stat-card">

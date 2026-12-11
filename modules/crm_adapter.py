@@ -10,6 +10,10 @@ from datetime import datetime
 
 INTEGRATION_CONTRACT_VERSION = 'v1'
 
+# Verdicts that are never returned to a CRM: these emails (and records left
+# with no usable email) are withheld from every response.
+BAD_VERDICTS = ('invalid', 'disposable', 'role_based')
+
 
 def build_contract_metadata(response_format: str = 'standard') -> Dict[str, str]:
     """Build stable integration-contract metadata for API consumers."""
@@ -31,7 +35,7 @@ def segregate_validation_results(
     Args:
         validation_results: List of validation results
         include_catchall_in_clean: Whether to include catch-all emails in clean list
-        include_role_based_in_clean: Whether to include role-based emails in clean list
+        include_role_based_in_clean: Ignored; role-based emails are never clean
 
     Returns:
         Dict with segregated lists: clean, catchall, invalid, disposable, role_based
@@ -46,7 +50,7 @@ def segregate_validation_results(
 
     for result in validation_results:
         email = result.get('email')
-        is_valid = result.get('valid', False)
+        is_valid = result.get('valid', result.get('status') == 'valid')
         checks = result.get('checks', {})
 
         # Extract flags
@@ -66,9 +70,6 @@ def segregate_validation_results(
                 segregated['clean'].append(result)
         elif is_role_based:
             segregated['role_based'].append(result)
-            # Optionally include in clean list
-            if include_role_based_in_clean:
-                segregated['clean'].append(result)
         else:
             # Valid, non-catchall, non-disposable, non-role-based
             segregated['clean'].append(result)
@@ -148,7 +149,7 @@ def _build_records_by_id(
 
     for result in enriched_results:
         rec_id = result.get('crm_record_id')
-        if not rec_id:
+        if not rec_id or _get_verdict(result) in BAD_VERDICTS:
             continue
 
         if rec_id not in records_by_id:
@@ -273,12 +274,14 @@ def build_crm_response(
 
     # Build summary with catch-all count
     catchall_count = sum(1 for r in records if r.get('is_catchall', False))
+    kept_records = [r for r in records if _get_verdict(r) not in BAD_VERDICTS]
 
     summary = {
         'total': len(records),
         'valid': sum(1 for r in records if r['status'] == 'valid'),
         'invalid': sum(1 for r in records if r['status'] == 'invalid'),
         'catchall': catchall_count,
+        'removed': len(records) - len(kept_records),
     }
 
     response = {
@@ -287,7 +290,7 @@ def build_crm_response(
         'crm_vendor': crm_vendor,
         'contract': build_contract_metadata('standard'),
         'summary': summary,
-        'records': records,
+        'records': kept_records,
         'timestamp': datetime.now().isoformat(),
     }
 
@@ -422,7 +425,12 @@ def build_segregated_crm_response(
         'role_based': len(segregated['role_based']),
         'valid': sum(1 for r in enriched_results if r['status'] == 'valid'),
         'record_count': len(records_by_id),
+        'removed': sum(len(segregated[v]) for v in BAD_VERDICTS),
     }
+
+    # Bad emails are counted above but never delivered to the CRM
+    for verdict in BAD_VERDICTS:
+        segregated[verdict] = []
 
     response = {
         'event': event,

@@ -23,8 +23,8 @@ async function loadEmails() {
         if (data.success) {
             // Always refresh the full dataset, but then re-apply whatever
             // filters are currently selected in the UI so the view stays
-            // on "Invalid" / "Disposable" etc instead of jumping back
-            // to "All Status" after a re-verify or delete.
+            // on "Disposable" etc instead of jumping back
+            // to "All Status" after a delete.
             allEmails = data.emails;
             filterEmails();
         } else {
@@ -86,7 +86,6 @@ function filterEmails() {
  */
 function updateStats() {
     const validCount = allEmails.filter(e => e.status === 'valid').length;
-    const invalidCount = allEmails.filter(e => e.status === 'invalid').length;
     const disposableCount = allEmails.filter(
         e => e.status === 'disposable' || e.type === 'disposable'
     ).length;
@@ -94,7 +93,6 @@ function updateStats() {
 
     document.getElementById('total-count').textContent = allEmails.length;
     document.getElementById('valid-count').textContent = validCount;
-    document.getElementById('invalid-count').textContent = invalidCount;
     const showingEl = document.getElementById('showing-count');
     if (showingEl) {
         showingEl.textContent = filteredEmails.length;
@@ -150,7 +148,6 @@ function renderEmails() {
             <td>${email.validation_count || 0}</td>
             <td class="actions-cell">
                 <button class="btn-primary-sm" onclick='showEmailDetails(${JSON.stringify(email).replace(/'/g, "&apos;")})'>Details</button>
-                ${email.status === 'invalid' ? `<button class="btn-secondary-sm" onclick="reverifyEmail('${encodeURIComponent(email.email)}')">Re-verify</button>` : ''}
                 ${email.status === 'disposable' ? `<button class="btn-danger-sm" onclick="deleteEmailWrapper('${encodeURIComponent(email.email)}')">Delete</button>` : ''}
             </td>
         </tr>
@@ -217,147 +214,6 @@ function showEmailDetails(email) {
         </div>
     `;
     document.getElementById('email-details-modal').style.display = 'flex';
-}
-
-/**
- * Re-verify a single invalid email
- */
-async function reverifyEmail(rawEmail) {
-    const email = decodeURIComponent(rawEmail);
-    if (!confirm(`Re-verify ${email}? This may take a moment.`)) {
-        return;
-    }
-    try {
-        const response = await fetch('/admin/api/emails/reverify', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ emails: [email] }),
-        });
-        const data = await response.json();
-        if (!data.success) {
-            return showError('Re-verify failed: ' + (data.error || 'Unknown error'));
-        }
-        // Reload table to reflect updated status while keeping filters
-        await loadEmails();
-    } catch (err) {
-        showError('Re-verify error: ' + err.message);
-    }
-}
-
-/**
- * Re-verify all invalid emails in the database, with in-page progress
- * and a simple summary report when finished.
- */
-async function reverifyAllInvalid() {
-    const invalidEmails = allEmails.filter(e => e.status === 'invalid').map(e => e.email);
-
-    if (invalidEmails.length === 0) {
-        alert('There are no invalid emails to re-verify.');
-        return;
-    }
-
-    if (!confirm(`Re-verify all ${invalidEmails.length} invalid emails? This may take several minutes.`)) {
-        return;
-    }
-
-    const BATCH_SIZE = 100;
-    const total = invalidEmails.length;
-    let processed = 0;
-
-    // Per-run summary counters
-    let rescuedCount = 0;           // invalid -> valid
-    let stillInvalidCount = 0;      // stayed invalid
-    let markedDisposableCount = 0;  // marked disposable / obvious junk
-
-    const btn = document.getElementById('reverify-all-btn');
-
-    if (btn) {
-        btn.disabled = true;
-    }
-
-    console.log('[REVERIFY] Starting bulk re-verify for', total, 'invalid email(s). Batch size:', BATCH_SIZE);
-    setBulkStatus(`Starting re-verify for ${total} invalid email(s)...`, 'in-progress', 0);
-
-    try {
-        while (processed < total) {
-            const batch = invalidEmails.slice(processed, processed + BATCH_SIZE);
-            console.log('[REVERIFY] Sending batch', processed + 1, 'to', processed + batch.length, 'to /admin/api/emails/reverify');
-
-            const response = await fetch('/admin/api/emails/reverify', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ emails: batch }),
-            });
-            const data = await response.json();
-            if (!data.success) {
-                setBulkStatus(`Bulk re-verify failed after ${processed} of ${total} emails: ${data.error || 'Unknown error'}`, 'error', processed / total);
-                return showError('Bulk re-verify failed: ' + (data.error || 'Unknown error'));
-            }
-
-            // Use the per-email results from the backend to build a summary
-            if (Array.isArray(data.results)) {
-                let batchRescued = 0;
-                let batchStillInvalid = 0;
-                let batchMarkedDisposable = 0;
-
-                data.results.forEach(r => {
-                    const isValid = !!r.valid;
-                    const isDisposable = (r.status === 'disposable') ||
-                        (r.checks && r.checks.type && r.checks.type.is_disposable);
-
-                    if (isDisposable) {
-                        markedDisposableCount++;
-                        batchMarkedDisposable++;
-                    } else if (isValid) {
-                        rescuedCount++;
-                        batchRescued++;
-                    } else {
-                        stillInvalidCount++;
-                        batchStillInvalid++;
-                    }
-                });
-
-                console.log('[REVERIFY] Batch summary', {
-                    batchStart: processed + 1,
-                    batchEnd: processed + batch.length,
-                    batchSize: batch.length,
-                    rescued: batchRescued,
-                    stillInvalid: batchStillInvalid,
-                    markedDisposable: batchMarkedDisposable,
-                });
-            }
-
-            processed += batch.length;
-            setBulkStatus(`Re-verifying invalid emails... ${processed} / ${total} complete`, 'in-progress', processed / total);
-        }
-
-        // Reload and keep current filters applied
-        await loadEmails();
-
-        // Build a human-readable summary for the banner
-        const summaryParts = [];
-        summaryParts.push(`Processed ${total} invalid email(s).`);
-        summaryParts.push(`${rescuedCount} became valid.`);
-        if (markedDisposableCount > 0) summaryParts.push(`${markedDisposableCount} were marked disposable.`);
-        if (stillInvalidCount > 0) summaryParts.push(`${stillInvalidCount} are still invalid.`);
-
-        const summaryMessage = 'Re-verify complete. ' + summaryParts.join(' ');
-        console.log('[REVERIFY] Bulk re-verify summary:', {
-            total,
-            rescuedCount,
-            stillInvalidCount,
-            markedDisposableCount,
-        });
-
-        setBulkStatus(summaryMessage, 'success', 1);
-    } catch (err) {
-        setBulkStatus(`Bulk re-verify error after ${processed} of ${total} emails: ${err.message}`, 'error', processed / total);
-        showError('Bulk re-verify error: ' + err.message);
-    } finally {
-        if (btn) {
-            btn.disabled = false;
-        }
-    }
 }
 
 /**

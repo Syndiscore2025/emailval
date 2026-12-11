@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from modules.smtp_check_async import validate_smtp_batch, validate_smtp_batch_with_progress, check_catchall_for_domains
 from modules.file_parser import parse_file
 from modules.utils import normalize_email, create_validation_result, calculate_deliverability_score, get_deliverability_rating
-from modules.email_tracker import get_tracker
+from modules.email_tracker import get_tracker, classify_email_status
 from modules.job_tracker import get_job_tracker
 from modules.api_auth import require_api_key, get_key_manager, resolve_request_key
 from modules.crm_adapter import (
@@ -137,6 +137,16 @@ def _ensure_request_id() -> Optional[str]:
     return request.request_id
 
 
+def _is_clean_result(result: Dict[str, Any]) -> bool:
+    """True only for deliverable emails that are neither disposable nor role-based."""
+    type_checks = result.get("checks", {}).get("type", {})
+    return (
+        bool(result.get("valid", False))
+        and not type_checks.get("is_disposable", False)
+        and not type_checks.get("is_role_based", False)
+    )
+
+
 def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_smtp: bool = True):
     """Run validation in background thread with real-time progress.
 
@@ -197,7 +207,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                 validation_results.append(result)
 
                 type_checks = result.get("checks", {}).get("type", {})
-                if result.get("valid", False):
+                if _is_clean_result(result):
                     valid += 1
                 if type_checks.get("is_disposable", False):
                     disposable += 1
@@ -209,7 +219,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                     continue
 
                 invalid = completed_precheck - valid
-                personal = valid - disposable - role_based
+                personal = valid
 
                 # Map phase 1 progress into the appropriate portion of the bar.
                 # If include_smtp is False, PRECHECK_WEIGHT will be 1.0 so this covers 0-100%.
@@ -245,7 +255,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
 
         # If SMTP is disabled for this job (or globally), we can finish after pre-checks.
         if not effective_include_smtp:
-            final_valid = sum(1 for r in validation_results if r.get("valid", False))
+            final_valid = sum(1 for r in validation_results if _is_clean_result(r))
             final_invalid = total_emails - final_valid
 
             final_disposable = sum(
@@ -258,7 +268,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                 for r in validation_results
                 if r.get("checks", {}).get("type", {}).get("is_role_based", False)
             )
-            final_personal = final_valid - final_disposable - final_role_based
+            final_personal = final_valid
 
             # Catch-all is 0 for pre-check only (no SMTP = no catch-all detection)
             final_catchall = 0
@@ -431,7 +441,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                     )
 
         # After merging SMTP results, compute final stats and push one last update
-        final_valid = sum(1 for r in validation_results if r.get("valid", False))
+        final_valid = sum(1 for r in validation_results if _is_clean_result(r))
         final_invalid = total_emails - final_valid
 
         final_disposable = sum(
@@ -444,7 +454,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
             for r in validation_results
             if r.get("checks", {}).get("type", {}).get("is_role_based", False)
         )
-        final_personal = final_valid - final_disposable - final_role_based
+        final_personal = final_valid
 
         # Count catch-all emails
         final_catchall = sum(
@@ -1508,14 +1518,6 @@ def get_emails():
 
         for email, data in tracker.data.get('emails', {}).items():
             status = data.get('status')
-            if not status:
-                # Backwards compatible: infer from "valid" flag if no explicit status
-                if data.get('valid') is True:
-                    status = 'valid'
-                elif data.get('valid') is False:
-                    status = 'invalid'
-                else:
-                    status = 'unknown'
 
             # Do not return hard-deleted entries in the main explorer.
             # We still keep minimal history in the tracker file, but rows
@@ -1523,6 +1525,13 @@ def get_emails():
             # disappear from this table once removed.
             if status and status.startswith('deleted_'):
                 continue
+
+            # Re-derive status so older "invalid" and role-based records
+            # also land in the disposable bucket.
+            if data.get('valid') is None:
+                status = status or 'unknown'
+            else:
+                status, _ = classify_email_status(data)
 
             emails_data.append({
                 'email': email,
@@ -1540,77 +1549,6 @@ def get_emails():
         return jsonify({"success": True, "emails": emails_data})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
-
-@app.route('/admin/api/emails/reverify', methods=['POST'])
-@require_admin_api
-def admin_reverify_emails():
-    """Re-validate one or more invalid emails.
-
-    Request JSON: {"emails": ["foo@example.com", ...]}
-    """
-    try:
-        data = request.get_json() or {}
-        emails = data.get('emails') or []
-
-        if not isinstance(emails, list) or not emails:
-            return jsonify({"success": False, "error": "No emails provided"}), 400
-
-        tracker = get_tracker()
-        tracker.data = tracker._load_database()
-        results = []
-
-        for raw_email in emails:
-            if not raw_email or not isinstance(raw_email, str):
-                continue
-
-            email = raw_email.strip().lower()
-
-            # First, check if this is obviously invalid junk
-            is_obvious, reason = is_obviously_invalid(email)
-            if is_obvious:
-                record = tracker.data.get("emails", {}).get(email, {})
-                record["status"] = "disposable"
-                record["delete_reason"] = reason or "obvious_invalid"
-                record["valid"] = False
-                record["is_disposable"] = True
-                tracker.data.setdefault("emails", {})[email] = record
-                tracker._save_database()
-                results.append({"email": email, "status": "disposable", "reason": record["delete_reason"]})
-                continue
-
-            # Run validation twice max
-            first = validate_email_complete(email, include_smtp=True)
-            final = first
-            if not first.get("valid"):
-                second = validate_email_complete(email, include_smtp=True)
-                if second.get("valid"):
-                    meta = second.setdefault("meta", {})
-                    meta["rescued_on_second_pass"] = True
-                    final = second
-                else:
-                    checks = final.setdefault("checks", {})
-                    type_checks = checks.setdefault("type", {})
-                    type_checks["is_disposable"] = True
-                    if not type_checks.get("email_type"):
-                        type_checks["email_type"] = "disposable"
-                    errors = final.setdefault("errors", [])
-                    errors.append({
-                        "code": "failed_twice",
-                        "message": "Still invalid after re-verify; marked disposable.",
-                    })
-
-            # Update tracker with this single-email session
-            tracker.track_emails([email], [final], {"session_type": "admin_reverify"})
-            results.append({
-                "email": email,
-                "valid": final.get("valid", False),
-                "checks": final.get("checks", {}),
-            })
-
-        return jsonify({"success": True, "results": results})
-    except Exception as exc:
-        return jsonify({"success": False, "error": str(exc)}), 500
 
 
 @app.route('/admin/api/emails/delete', methods=['POST'])

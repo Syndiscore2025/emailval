@@ -21,12 +21,27 @@ from modules.runtime_state_backend import (
 DB_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'email_history.json')
 
 
+def classify_email_status(record: Dict[str, Any]) -> tuple:
+    """Return (status, dispose_reason) for a tracked email record.
+
+    Only deliverable, non-disposable, non-role-based emails are "valid".
+    Everything else goes straight to the "disposable" bucket for deletion.
+    """
+    if record.get("valid") is not True:
+        return "disposable", "invalid"
+    if record.get("is_disposable"):
+        return "disposable", "disposable"
+    if record.get("is_role_based"):
+        return "disposable", "role_based"
+    return "valid", None
+
+
 class EmailTracker:
     """
     Persistent email tracking system for marketing campaigns
     Prevents sending to the same email multiple times across different uploads
     """
-    
+
     def __init__(self, db_file: str = DB_FILE):
         """Initialize the email tracker"""
         self.db_file = db_file
@@ -39,7 +54,7 @@ class EmailTracker:
 
     def _use_postgres(self) -> bool:
         return self.backend == 'postgres'
-    
+
     def _ensure_data_directory(self):
         """Ensure the data directory exists"""
         if self._use_postgres():
@@ -134,7 +149,7 @@ class EmailTracker:
             return True
         stats = data.get('stats', {})
         return any(stats.values()) if isinstance(stats, dict) else False
-    
+
     def _load_database(self) -> Dict[str, Any]:
         """Load the email history database"""
         with self.lock:
@@ -153,7 +168,7 @@ class EmailTracker:
                         return self._create_empty_database()
 
             return self._load_database_from_json()
-    
+
     def _create_empty_database(self) -> Dict[str, Any]:
         """Create an empty database structure"""
         return {
@@ -165,7 +180,7 @@ class EmailTracker:
                 "total_duplicates_prevented": 0
             }
         }
-    
+
     def _save_database(self):
         """Save the database to disk"""
         with self.lock:
@@ -188,10 +203,10 @@ class EmailTracker:
     def check_duplicates(self, emails: List[str]) -> Dict[str, Any]:
         """
         Check which emails are duplicates (already seen before)
-        
+
         Args:
             emails: List of email addresses to check
-            
+
         Returns:
             Dictionary with new_emails, duplicate_emails, and stats
         """
@@ -219,17 +234,17 @@ class EmailTracker:
                 "duplicate_count": len(duplicate_emails),
                 "total_checked": len(emails)
             }
-    
-    def track_emails(self, emails: List[str], validation_results: List[Dict] = None, 
+
+    def track_emails(self, emails: List[str], validation_results: List[Dict] = None,
                     session_info: Dict = None) -> Dict[str, Any]:
         """
         Track emails in the database
-        
+
         Args:
             emails: List of email addresses to track
             validation_results: Optional validation results for each email
             session_info: Optional session metadata (filename, upload_time, etc.)
-            
+
         Returns:
             Tracking statistics
         """
@@ -294,12 +309,7 @@ class EmailTracker:
                         record["checks"] = validation_data.get('checks', {})
 
                         # Update high-level status for admin filtering
-                        if record["valid"] is True:
-                            record["status"] = "valid"
-                        elif record.get("is_disposable"):
-                            record["status"] = "disposable"
-                        else:
-                            record["status"] = "invalid"
+                        record["status"], record["dispose_reason"] = classify_email_status(record)
 
                     updated_count += 1
                 else:
@@ -323,12 +333,7 @@ class EmailTracker:
                         email_record["last_validated"] = timestamp
                         email_record["checks"] = validation_data.get('checks', {})
 
-                        if email_record["valid"] is True:
-                            email_record["status"] = "valid"
-                        elif email_record.get("is_disposable"):
-                            email_record["status"] = "disposable"
-                        else:
-                            email_record["status"] = "invalid"
+                        email_record["status"], email_record["dispose_reason"] = classify_email_status(email_record)
                     else:
                         email_record["valid"] = None
                         email_record["type"] = "unknown"
@@ -369,7 +374,7 @@ class EmailTracker:
                 "total_emails_in_database": len(self.data["emails"]),
                 "total_duplicates_prevented_all_time": self.data["stats"]["total_duplicates_prevented"]
             }
-    
+
     def get_email(self, email: str) -> Optional[Dict[str, Any]]:
         """Return a validation-result-compatible dict for a tracked email.
 
@@ -418,20 +423,20 @@ class EmailTracker:
                 "total_duplicates_prevented": self.data["stats"]["total_duplicates_prevented"],
                 "database_file": self.db_file
             }
-    
+
     def clear_database(self):
         """Clear all tracked emails (use with caution!)"""
         with self.lock:
             self.data = self._create_empty_database()
             self._save_database()
-    
+
     def export_emails(self, valid_only: bool = False) -> List[str]:
         """
         Export all tracked emails
-        
+
         Args:
             valid_only: If True, only export emails that passed validation
-            
+
         Returns:
             List of email addresses
         """
