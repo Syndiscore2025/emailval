@@ -29,6 +29,7 @@ from modules.syntax_check import validate_syntax
 from modules.domain_check import validate_domain
 from modules.type_check import validate_type
 from modules.smtp_check import validate_smtp
+from concurrent.futures import ThreadPoolExecutor
 from modules.smtp_check_async import validate_smtp_batch, validate_smtp_batch_with_progress, check_catchall_for_domains
 from modules.file_parser import parse_file
 from modules.utils import normalize_email, create_validation_result, calculate_deliverability_score, get_deliverability_rating
@@ -95,6 +96,7 @@ logger.info("Email Validator application starting", extra={
 SMTP_ENABLED = os.getenv("SMTP_ENABLED", "false").lower() == "true"
 APP_VERSION = os.getenv("APP_VERSION", "1.0.0")
 APP_START_TIME = time.time()
+PROGRESS_UPDATE_INTERVAL = 1.0
 
 DEFAULT_SECRET_KEY = 'dev-secret-key-change-in-production'
 REQUEST_ID_HEADER = 'X-Request-ID'
@@ -181,43 +183,32 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
         logger.info("Phase 1: Running syntax/domain/type checks", extra={'job_id': job_id})
 
 
-        # For smoother real-time updates on large files, update progress more frequently
-        # but avoid writing to disk on every single email.
-        UPDATE_BATCH_SIZE = 10 if total_emails > 200 else 1
+        # Persist progress at most once per interval; each write is a DB/file transaction.
         last_update_time = time.time()
+        valid = disposable = role_based = 0
 
-        for i, email in enumerate(emails_to_validate):
-            result = validate_email_complete(email, include_smtp=False)
-            validation_results.append(result)
+        precheck_workers = max(1, int(os.getenv("PRECHECK_MAX_WORKERS", "32")))
+        with ThreadPoolExecutor(max_workers=precheck_workers) as precheck_pool:
+            precheck_iter = precheck_pool.map(
+                lambda e: validate_email_complete(e, include_smtp=False),
+                emails_to_validate,
+            )
+            for completed_precheck, result in enumerate(precheck_iter, start=1):
+                validation_results.append(result)
 
-            completed_precheck = i + 1
+                type_checks = result.get("checks", {}).get("type", {})
+                if result.get("valid", False):
+                    valid += 1
+                if type_checks.get("is_disposable", False):
+                    disposable += 1
+                if type_checks.get("is_role_based", False):
+                    role_based += 1
 
+                now = time.time()
+                if now - last_update_time < PROGRESS_UPDATE_INTERVAL and completed_precheck != total_emails:
+                    continue
 
-            # Decide whether to push a progress update
-            should_update = False
-            if completed_precheck % UPDATE_BATCH_SIZE == 0:
-                should_update = True
-
-            # Also update at least once per second so ETA doesn't drift upwards
-            now = time.time()
-            if now - last_update_time >= 1.0:
-                should_update = True
-
-            if completed_precheck == total_emails:
-                should_update = True
-
-            if should_update:
-                valid = sum(1 for r in validation_results if r.get('valid', False))
                 invalid = completed_precheck - valid
-
-                disposable = sum(
-                    1 for r in validation_results
-                    if r.get("checks", {}).get("type", {}).get("is_disposable", False)
-                )
-                role_based = sum(
-                    1 for r in validation_results
-                    if r.get("checks", {}).get("type", {}).get("is_role_based", False)
-                )
                 personal = valid - disposable - role_based
 
                 # Map phase 1 progress into the appropriate portion of the bar.
@@ -324,12 +315,20 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
         # ---------------------------------
         # Phase 2: SMTP checks with progress
         # ---------------------------------
+        valid_precheck = valid
+        invalid_precheck = total_emails - valid_precheck
+        smtp_last_update = [0.0]
+
         def progress_callback(completed_smtp, total_smtp):
             """Update job progress during SMTP phase.
 
             We treat phase 1 as 40% of the work and phase 2 as 60%.
             This keeps the progress bar moving smoothly for large files.
             """
+            now = time.time()
+            if now - smtp_last_update[0] < PROGRESS_UPDATE_INTERVAL and completed_smtp != total_smtp:
+                return
+            smtp_last_update[0] = now
 
             # Phase 1 is fully done at this point
             precheck_progress = PRECHECK_WEIGHT
@@ -345,11 +344,6 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                 job_id,
                 effective_validated,
             )
-
-            # For logging, still show current pre-check counts so we can see
-            # how many emails look good so far.
-            valid_precheck = sum(1 for r in validation_results if r.get("valid", False))
-            invalid_precheck = total_emails - valid_precheck
 
             logger.debug("SMTP validation progress", extra={
                 'job_id': job_id,

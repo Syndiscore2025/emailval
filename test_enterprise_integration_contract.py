@@ -309,6 +309,74 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             session['admin_logged_in'] = True
             self.assertEqual(protected(), ('ok', 200))
 
+    def test_domain_check_does_not_permanently_cache_transient_dns_failures(self):
+        import dns.exception
+        from modules import domain_check
+
+        domain_check._DOMAIN_CACHE.pop('flaky-example.com', None)
+        domain_check._TRANSIENT_CACHE.pop('flaky-example.com', None)
+        mx_record = MagicMock()
+        mx_record.exchange = 'mx.flaky-example.com.'
+
+        with patch.object(domain_check._RESOLVER, 'resolve',
+                          side_effect=[dns.exception.Timeout(), dns.exception.Timeout(), [mx_record]]):
+            first = domain_check.validate_domain('user@flaky-example.com')
+            self.assertFalse(first['valid'])
+            self.assertNotIn('flaky-example.com', domain_check._DOMAIN_CACHE)
+            self.assertIs(domain_check.validate_domain('user@flaky-example.com'), first)
+
+            domain_check._TRANSIENT_CACHE.pop('flaky-example.com', None)
+            second = domain_check.validate_domain('user@flaky-example.com')
+
+        self.assertTrue(second['valid'])
+        self.assertEqual(second['mx_records'], ['mx.flaky-example.com.'])
+        domain_check._DOMAIN_CACHE.pop('flaky-example.com', None)
+
+    def test_catchall_check_probes_crm_domain_map_without_valid_flag(self):
+        from modules import smtp_check_async
+
+        smtp_check_async._CATCHALL_CACHE.pop('crm-example.com', None)
+        probe_result = {'is_catchall': True, 'confidence': 'high', 'errors': []}
+
+        with patch.object(smtp_check_async, 'check_catchall_domain', return_value=probe_result) as probe:
+            results = smtp_check_async.check_catchall_for_domains(
+                {'lead@crm-example.com': {'domain': 'crm-example.com', 'mx_records': ['mx.crm-example.com.']}},
+            )
+
+        probe.assert_called_once_with('crm-example.com', 'mx.crm-example.com', 3, None, num_tests=2)
+        self.assertEqual(results['crm-example.com'], probe_result)
+        smtp_check_async._CATCHALL_CACHE.pop('crm-example.com', None)
+
+    def test_background_precheck_preserves_order_and_counts(self):
+        emails = [f'user{i}@example.com' for i in range(50)]
+        captured = {}
+
+        class CapturingTracker:
+            def track_emails(self, tracked_emails, results, meta):
+                captured['results'] = results
+
+        def fake_validate(email, include_smtp=False):
+            index = int(email[4:email.index('@')])
+            return {
+                'email': email,
+                'valid': index % 2 == 0,
+                'checks': {'type': {'is_disposable': index % 10 == 0, 'is_role_based': False}},
+            }
+
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        job_id = job_tracker.create_job(len(emails))
+
+        with patch.object(app_module, 'get_job_tracker', return_value=job_tracker), \
+                patch.object(app_module, 'validate_email_complete', side_effect=fake_validate):
+            app_module.run_smtp_validation_background(job_id, emails, CapturingTracker(), include_smtp=False)
+
+        self.assertEqual([r['email'] for r in captured['results']], emails)
+        job = job_tracker.get_job(job_id)
+        self.assertEqual(job['status'], 'completed')
+        self.assertEqual(job['validated_count'], 50)
+        self.assertEqual(job['valid_count'], 25)
+        self.assertEqual(job['disposable_count'], 5)
+
     def test_api_key_manager_refreshes_before_write_across_instances(self):
         db_file = os.path.join(self.temp_dir.name, 'api_keys.json')
         first_manager = api_auth.APIKeyManager(db_file=db_file)

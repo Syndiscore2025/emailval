@@ -3,14 +3,21 @@ Async SMTP Email Verification Module
 Verifies mailbox existence via SMTP using concurrent connections
 This is 10-50x faster than sequential validation
 """
+import json
 import smtplib
 import socket
 import os
+import time
 from typing import Dict, Any, Optional, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from .utils import extract_domain
 from .domain_check import validate_domain
 from .catchall_check import check_catchall_domain
+from .runtime_state_backend import (
+    get_runtime_state_table_name,
+    postgres_transaction,
+    use_postgres_runtime_state,
+)
 
 # Domain-level catch-all cache (domain -> catch-all result)
 # This prevents redundant catch-all checks for the same domain
@@ -259,45 +266,120 @@ def check_catchall_for_domains(
 
     print(f"[CATCHALL] Checking {len(unique_domains)} unique domains for catch-all status...")
 
-    for domain, domain_info in unique_domains.items():
-        # Check cache first
-        if domain in _CATCHALL_CACHE:
-            catchall_results[domain] = _CATCHALL_CACHE[domain]
-            continue
+    pending = {d: info for d, info in unique_domains.items() if d not in _CATCHALL_CACHE}
+    for domain in unique_domains.keys() - pending.keys():
+        catchall_results[domain] = _CATCHALL_CACHE[domain]
 
+    shared = _load_shared_catchall(list(pending.keys()))
+    for domain, result in shared.items():
+        _CATCHALL_CACHE[domain] = result
+        catchall_results[domain] = result
+        pending.pop(domain, None)
+
+    to_probe: Dict[str, str] = {}
+    for domain, domain_info in pending.items():
+        mx_records = domain_info.get("mx_records", [])
         # Skip if domain has no valid MX records
-        if not domain_info.get("valid", False):
+        if not domain_info.get("valid", bool(mx_records)):
             catchall_results[domain] = {
                 "is_catchall": False,
                 "confidence": "low",
                 "errors": ["Domain not valid - skipping catch-all check"]
             }
             continue
+        to_probe[domain] = mx_records[0].rstrip(".") if mx_records else domain
 
-        # Get MX host
-        mx_records = domain_info.get("mx_records", [])
-        if mx_records:
-            mx_host = mx_records[0].rstrip(".")
-        else:
-            mx_host = domain
-
-        # Perform catch-all check
+    def _probe(domain: str, mx_host: str) -> Dict[str, Any]:
         try:
-            result = check_catchall_domain(domain, mx_host, timeout, sender, num_tests=2)
-            catchall_results[domain] = result
-            _CATCHALL_CACHE[domain] = result  # Cache for future use
-
-            if result.get("is_catchall"):
-                print(f"[CATCHALL] ⚠️  {domain} is CATCH-ALL (confidence: {result.get('confidence')})")
+            return check_catchall_domain(domain, mx_host, timeout, sender, num_tests=2)
         except Exception as e:
-            catchall_results[domain] = {
+            return {
                 "is_catchall": False,
                 "confidence": "low",
                 "errors": [f"Catch-all check failed: {str(e)[:100]}"]
             }
 
+    newly_conclusive: Dict[str, Dict[str, Any]] = {}
+    if to_probe:
+        workers = min(len(to_probe), max(1, int(os.getenv("CATCHALL_MAX_WORKERS", "10"))))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(_probe, d, mx): d for d, mx in to_probe.items()}
+            for future in as_completed(futures):
+                domain = futures[future]
+                result = future.result()
+                catchall_results[domain] = result
+                _CATCHALL_CACHE[domain] = result
+                if result.get("confidence") != "low":
+                    newly_conclusive[domain] = result
+                if result.get("is_catchall"):
+                    print(f"[CATCHALL] ⚠️  {domain} is CATCH-ALL (confidence: {result.get('confidence')})")
+
+    _store_shared_catchall(newly_conclusive)
+
     print(f"[CATCHALL] Completed catch-all checks for {len(unique_domains)} domains")
     return catchall_results
+
+
+def _catchall_ttl_seconds() -> float:
+    try:
+        return float(os.getenv("CATCHALL_CACHE_TTL_HOURS", "168")) * 3600
+    except (TypeError, ValueError):
+        return 168 * 3600.0
+
+
+def _ensure_catchall_table(cursor) -> str:
+    table = get_runtime_state_table_name("catchall_cache")
+    cursor.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            domain TEXT PRIMARY KEY,
+            result TEXT NOT NULL,
+            checked_at DOUBLE PRECISION NOT NULL
+        )
+        """
+    )
+    return table
+
+
+def _load_shared_catchall(domains: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Load unexpired catch-all results shared across workers (Postgres only)."""
+    if not domains or not use_postgres_runtime_state():
+        return {}
+    try:
+        cutoff = time.time() - _catchall_ttl_seconds()
+        with postgres_transaction() as connection:
+            with connection.cursor() as cursor:
+                table = _ensure_catchall_table(cursor)
+                cursor.execute(
+                    f"SELECT domain, result FROM {table} WHERE domain = ANY(%s) AND checked_at >= %s",
+                    (domains, cutoff),
+                )
+                return {row[0]: json.loads(row[1]) for row in cursor.fetchall()}
+    except Exception as e:
+        print(f"[CATCHALL] Shared cache read failed: {str(e)[:100]}")
+        return {}
+
+
+def _store_shared_catchall(results: Dict[str, Dict[str, Any]]) -> None:
+    """Persist conclusive catch-all results for other workers (Postgres only)."""
+    if not results or not use_postgres_runtime_state():
+        return
+    try:
+        now = time.time()
+        with postgres_transaction() as connection:
+            with connection.cursor() as cursor:
+                table = _ensure_catchall_table(cursor)
+                cursor.executemany(
+                    f"""
+                    INSERT INTO {table} (domain, result, checked_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (domain) DO UPDATE
+                    SET result = EXCLUDED.result, checked_at = EXCLUDED.checked_at
+                    """,
+                    [(d, json.dumps(r), now) for d, r in results.items()],
+                )
+    except Exception as e:
+        print(f"[CATCHALL] Shared cache write failed: {str(e)[:100]}")
 
 
 def validate_smtp_batch_with_progress(

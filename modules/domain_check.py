@@ -2,9 +2,11 @@
 Email Domain Validation Module
 Validates email domains using DNS MX and A record lookups
 """
+import threading
+import time
 import dns.resolver
 import dns.exception
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Tuple
 from .utils import extract_domain
 
 # Simple in-memory cache to avoid repeated DNS lookups for the same domain
@@ -17,6 +19,21 @@ _RESOLVER = dns.resolver.Resolver()
 _RESOLVER.timeout = 2.0
 _RESOLVER.lifetime = 3.0
 _RESOLVER.cache = dns.resolver.LRUCache()
+
+# Per-domain locks so parallel validation threads resolve each domain only once
+_DOMAIN_LOCKS: Dict[str, threading.Lock] = {}
+_DOMAIN_LOCKS_GUARD = threading.Lock()
+
+_TRANSIENT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_TRANSIENT_TTL_SECONDS = 60.0
+
+
+def _get_domain_lock(domain: str) -> threading.Lock:
+    with _DOMAIN_LOCKS_GUARD:
+        lock = _DOMAIN_LOCKS.get(domain)
+        if lock is None:
+            lock = _DOMAIN_LOCKS[domain] = threading.Lock()
+        return lock
 
 
 def validate_domain(email: str) -> Dict[str, Any]:
@@ -39,6 +56,30 @@ def validate_domain(email: str) -> Dict[str, Any]:
     if cached is not None:
         return cached
 
+    with _get_domain_lock(domain):
+        cached = _DOMAIN_CACHE.get(domain)
+        if cached is not None:
+            return cached
+
+        transient_entry = _TRANSIENT_CACHE.get(domain)
+        if transient_entry is not None and transient_entry[0] > time.monotonic():
+            return transient_entry[1]
+
+        result, transient = _lookup_domain(domain)
+        # Transient DNS failures (timeouts, unreachable nameservers) are only
+        # held briefly so a later lookup can still succeed.
+        if result["valid"] or not transient:
+            _DOMAIN_CACHE[domain] = result
+            _TRANSIENT_CACHE.pop(domain, None)
+        else:
+            _TRANSIENT_CACHE[domain] = (time.monotonic() + _TRANSIENT_TTL_SECONDS, result)
+        return result
+
+
+def _lookup_domain(domain: str) -> Tuple[Dict[str, Any], bool]:
+    """Resolve MX/A records for a domain. Returns (result, transient_failure)."""
+    errors: List[str] = []
+    transient = False
     has_mx = False
     has_a = False
     mx_records: List[str] = []
@@ -54,10 +95,13 @@ def validate_domain(email: str) -> Dict[str, Any]:
         # No MX records, will check A records
         pass
     except dns.resolver.NoNameservers:
+        transient = True
         errors.append(f"No nameservers available for domain {domain}")
     except dns.exception.Timeout:
+        transient = True
         errors.append(f"DNS lookup timeout for domain {domain}")
     except Exception as e:
+        transient = True
         errors.append(f"DNS MX lookup error: {str(e)}")
 
     # Check for A records (fallback if no MX)
@@ -71,12 +115,15 @@ def validate_domain(email: str) -> Dict[str, Any]:
         except dns.resolver.NoAnswer:
             errors.append(f"Domain {domain} has no A records")
         except dns.resolver.NoNameservers:
+            transient = True
             if "No nameservers" not in str(errors):
                 errors.append(f"No nameservers available for domain {domain}")
         except dns.exception.Timeout:
+            transient = True
             if "timeout" not in str(errors):
                 errors.append(f"DNS lookup timeout for domain {domain}")
         except Exception as e:
+            transient = True
             errors.append(f"DNS A lookup error: {str(e)}")
 
     # Domain is valid if it has either MX or A records
@@ -93,9 +140,7 @@ def validate_domain(email: str) -> Dict[str, Any]:
         "errors": errors,
     }
 
-    # Cache result for subsequent lookups of the same domain
-    _DOMAIN_CACHE[domain] = result
-    return result
+    return result, transient
 
 
 def is_valid_domain(email: str) -> bool:
