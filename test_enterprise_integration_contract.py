@@ -1,4 +1,5 @@
 import base64
+import csv
 import io
 import json
 import os
@@ -849,6 +850,63 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             response.headers.get(app_module.INTEGRATION_CONTRACT_HEADER),
             INTEGRATION_CONTRACT_VERSION,
         )
+
+    def test_crm_webhook_drops_emails_already_received(self):
+        os.environ['API_AUTH_ENABLED'] = 'false'
+        tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
+        tracker.track_emails(['old@acme.com'], [{
+            'email': 'old@acme.com', 'valid': True,
+            'checks': {'type': {'is_disposable': False, 'is_role_based': False}},
+        }])
+
+        def fake_validate(email, include_smtp=False):
+            return {'email': email, 'valid': True, 'errors': [],
+                    'checks': {'type': {'is_disposable': False, 'is_role_based': False}}}
+
+        payload = {
+            'integration_mode': 'crm',
+            'crm_context': [
+                {'record_id': 'rec_old', 'email': 'old@acme.com'},
+                {'record_id': 'rec_new', 'email': 'new@acme.com'},
+            ],
+        }
+        with patch.object(app_module, 'validate_email_complete', side_effect=fake_validate) as validate, \
+                patch.object(app_module, 'get_tracker', return_value=tracker), \
+                patch.object(app_module, 'get_webhook_log_manager', return_value=self.webhook_log_manager):
+            response = app_module.app.test_client().post('/api/webhook/validate', json=payload)
+
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual([r['email'] for r in body['records']], ['new@acme.com'])
+        self.assertEqual(body['summary']['duplicates_removed'], 1)
+        self.assertEqual([c.args[0] for c in validate.call_args_list], ['new@acme.com'])
+
+    def test_job_export_contains_only_good_emails_from_that_job(self):
+        os.environ['API_AUTH_ENABLED'] = 'false'
+        tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        job_id = job_tracker.create_job(4)
+
+        def result(email, valid=True, role=False):
+            return {'email': email, 'valid': valid,
+                    'checks': {'type': {'is_disposable': False, 'is_role_based': role, 'email_type': 'role' if role else 'personal'}}}
+
+        batch = [result('jane@acme.com'), result('info@acme.com', role=True),
+                 result('noreply@acme.com', role=True), result('bad@nowhere.invalid', valid=False)]
+        tracker.track_emails([r['email'] for r in batch], batch, {'job_id': job_id})
+        tracker.track_emails(['other@acme.com'], [result('other@acme.com')], {'job_id': 'another-job'})
+
+        with patch.object(app_module, 'get_tracker', return_value=tracker), \
+                patch.object(app_module, 'get_job_tracker', return_value=job_tracker):
+            response = app_module.app.test_client().get(f'/api/jobs/{job_id}/export')
+
+        self.assertEqual(response.status_code, 200)
+        rows = list(csv.reader(io.StringIO(response.get_data(as_text=True))))
+        self.assertEqual(rows, [
+            ['Email', 'Status', 'Type'],
+            ['jane@acme.com', 'valid', 'personal'],
+            ['info@acme.com', 'role_based', 'role'],
+        ])
 
     def test_webhook_endpoint_reuses_response_for_idempotency_key(self):
         os.environ['API_AUTH_ENABLED'] = 'false'

@@ -2059,6 +2059,35 @@ def get_job_status(job_id):
     return jsonify(job), 200
 
 
+def _good_emails_csv_response(good_emails: List[Dict[str, Any]], filename: str):
+    """Build a CSV download of good emails (valid and kept role-based)."""
+    import io
+    import csv
+    from flask import make_response
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(['Email', 'Status', 'Type'])
+    for item in good_emails:
+        writer.writerow([item['email'], item['status'], item['type']])
+
+    response = make_response(output.getvalue())
+    response.headers['Content-Type'] = 'text/csv; charset=utf-8'
+    response.headers['Content-Disposition'] = f'attachment; filename={filename}'
+    response.headers['Cache-Control'] = 'no-cache'
+    return response
+
+
+@app.route('/api/jobs/<job_id>/export', methods=['GET'])
+@require_api_key
+def export_job_good_emails(job_id):
+    """Download the good emails (valid and kept role-based) from one upload job as CSV."""
+    if not get_job_tracker().get_job(job_id):
+        return jsonify({"error": "Job not found"}), 404
+    good_emails = get_tracker().get_good_emails(job_id=job_id)
+    return _good_emails_csv_response(good_emails, f'clean_emails_{secure_filename(job_id)}.csv')
+
+
 @app.route('/api/jobs/<job_id>/stream', methods=['GET'])
 @require_api_key
 def stream_job_progress(job_id):
@@ -2771,6 +2800,14 @@ def webhook_validate():
                 "error": "No email addresses found in request"
             }), 400
 
+        # CRM flows never receive the same lead twice: drop emails already
+        # seen in a previous upload/request before validating.
+        duplicates_removed = 0
+        if integration_mode == 'crm' or crm_context:
+            duplicate_check = get_tracker().check_duplicates(emails)
+            duplicates_removed = duplicate_check["duplicate_count"]
+            emails = duplicate_check["new_emails"]
+
         record_operational_event(
             'webhook_received',
             status='received',
@@ -2947,6 +2984,8 @@ def webhook_validate():
                 event=event_type,
                 include_role_based_in_clean=data.get('include_role_based_in_clean', False)
             )
+
+        response["summary"]["duplicates_removed"] = duplicates_removed
 
         if file_results:
             response["files"] = file_results
@@ -3260,6 +3299,24 @@ def crm_upload_leads():
                     "hint": "Enable auto_validate premium feature in CRM configuration"
                 }), 403
 
+        # Never send the same lead to the CRM twice: drop duplicates within
+        # this upload and emails already seen in previous uploads.
+        from modules.utils import deduplicate_emails
+        duplicate_check = get_tracker().check_duplicates(deduplicate_emails(emails))
+        duplicates_removed = len(emails) - duplicate_check["new_count"]
+        emails = duplicate_check["new_emails"]
+
+        if not emails:
+            return jsonify({
+                "success": True,
+                "upload_id": None,
+                "status": "no_new_leads",
+                "validation_mode": validation_mode,
+                "email_count": 0,
+                "duplicates_removed": duplicates_removed,
+                "message": "All emails in this upload were already received previously; nothing to validate."
+            }), 200
+
         # Create upload record
         lead_manager = get_lead_manager()
         settings = crm_config.get('settings', {})
@@ -3378,6 +3435,7 @@ def crm_upload_leads():
                 "status": "validating",
                 "validation_mode": "auto",
                 "email_count": len(emails),
+                "duplicates_removed": duplicates_removed,
                 "message": "Auto-validation started. Check status at /api/crm/leads/{upload_id}/status"
             }), 202
 
@@ -3388,6 +3446,7 @@ def crm_upload_leads():
             "status": "pending_validation",
             "validation_mode": "manual",
             "email_count": len(emails),
+            "duplicates_removed": duplicates_removed,
             "message": "Upload created. Trigger validation with POST /api/crm/leads/{upload_id}/validate"
         }), 201
 
@@ -3860,8 +3919,9 @@ def export_tracked_emails():
     Export all tracked emails
 
     Query params:
-    - valid_only: "true" to export only validated emails
-    - format: "json" or "csv" (default: json)
+    - valid_only: "true" to export only validated emails (json format)
+    - format: "json" or "csv" (default: json). CSV contains only good
+      emails (valid and kept role-based).
 
     Returns:
         List of tracked emails
@@ -3871,26 +3931,10 @@ def export_tracked_emails():
         valid_only = request.args.get('valid_only', 'false').lower() == 'true'
         export_format = request.args.get('format', 'json').lower()
 
-        emails = tracker.export_emails(valid_only=valid_only)
-
         if export_format == 'csv':
-            import io
-            import csv
-            from flask import make_response
-
-            output = io.StringIO()
-            writer = csv.writer(output)
-            writer.writerow(['Email'])
-            for email in emails:
-                writer.writerow([email])
-
-            output.seek(0)
-            response = make_response(output.getvalue())
-            response.headers['Content-Type'] = 'text/csv; charset=utf-8'
-            response.headers['Content-Disposition'] = 'attachment; filename=tracked_emails.csv'
-            response.headers['Cache-Control'] = 'no-cache'
-            return response
+            return _good_emails_csv_response(tracker.get_good_emails(), 'tracked_emails.csv')
         else:
+            emails = tracker.export_emails(valid_only=valid_only)
             return jsonify({
                 "success": True,
                 "total_emails": len(emails),

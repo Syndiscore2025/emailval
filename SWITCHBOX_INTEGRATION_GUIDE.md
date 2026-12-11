@@ -362,6 +362,8 @@ After a bulk upload completes, results are segregated by disposition.
 
 Invalid and disposable emails are **never returned**. This includes high-risk role addresses (admin@, support@, noreply@, postmaster@, abuse@, billing@, security@, etc.), which are counted as `disposable`. Low-risk role addresses (info@, office@, contact@, sales@, hello@, etc.) are counted as `role_based` and only returned, through the `clean` list, when `include_role_based_in_clean` is `true`. Withheld emails are counted in `summary` (and totalled in `summary.removed`), but the `invalid`, `disposable` and `role_based` lists are always empty, and CRM records left with no usable email are omitted from `records_by_id` and `records`.
 
+Leads are never delivered twice: emails already received in a previous upload or webhook call are dropped before validation and reported only as a count (`duplicates_removed` on lead uploads and in the webhook `summary`). A lead upload where every email is a duplicate returns `200` with `"status": "no_new_leads"` and no `upload_id`.
+
 ```json
 {
   "upload_id": "upl_abc123",

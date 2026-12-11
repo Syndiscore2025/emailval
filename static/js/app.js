@@ -4,6 +4,7 @@
 const state = {
     selectedFiles: [],
     validationResults: [],
+    lastJobId: null,
     isProcessing: false
 };
 
@@ -348,6 +349,7 @@ async function uploadFiles() {
 
         const data = await response.json();
         const jobId = data.job_id;
+        state.lastJobId = jobId || null;
 
         console.log('[UPLOAD] Response data:', data);
         console.log('[UPLOAD] Job ID:', jobId);
@@ -735,22 +737,14 @@ function displayBulkResults(data) {
 
 // Export results as CSV
 async function exportResults() {
-    if (!state.validationResults || state.validationResults.length === 0) {
+    if (!state.lastJobId) {
         showError('No results to export');
         return;
     }
 
     try {
-        const response = await fetch('/export', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                results: state.validationResults,
-                format: 'csv'
-            })
-        });
+        // Only good emails (valid and kept role-based) from this upload
+        const response = await fetch(`/api/jobs/${encodeURIComponent(state.lastJobId)}/export`);
 
         if (!response.ok) {
             throw new Error('Export failed');
@@ -761,7 +755,7 @@ async function exportResults() {
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `validation_results_${Date.now()}.csv`;
+        a.download = `clean_emails_${Date.now()}.csv`;
         document.body.appendChild(a);
         a.click();
         window.URL.revokeObjectURL(url);

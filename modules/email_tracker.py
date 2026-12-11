@@ -289,6 +289,8 @@ class EmailTracker:
                     }
                     validation_lookup[email_key] = flattened_result
 
+            job_id = (session_info or {}).get("job_id")
+
             for email in emails:
                 email_lower = email.lower().strip()
                 validation_data = validation_lookup.get(email_lower, {})
@@ -314,6 +316,8 @@ class EmailTracker:
 
                         # Update high-level status for admin filtering
                         record["status"], record["dispose_reason"] = classify_email_status(record, email_lower)
+                        if job_id:
+                            record["last_job_id"] = job_id
 
                     updated_count += 1
                 else:
@@ -338,6 +342,8 @@ class EmailTracker:
                         email_record["checks"] = validation_data.get('checks', {})
 
                         email_record["status"], email_record["dispose_reason"] = classify_email_status(email_record, email_lower)
+                        if job_id:
+                            email_record["last_job_id"] = job_id
                     else:
                         email_record["valid"] = None
                         email_record["type"] = "unknown"
@@ -454,6 +460,21 @@ class EmailTracker:
                 else:
                     emails.append(email)
             return sorted(emails)
+
+    def get_good_emails(self, job_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return valid and kept role-based emails, optionally for one upload job."""
+        with self.lock:
+            self._refresh_from_storage()
+            good = []
+            for email, record in self.data["emails"].items():
+                if job_id and record.get("last_job_id") != job_id:
+                    continue
+                if str(record.get("status", "")).startswith("deleted_"):
+                    continue
+                status, _ = classify_email_status(record, email)
+                if status in ("valid", "role_based"):
+                    good.append({"email": email, "status": status, "type": record.get("type", "unknown")})
+            return good
 
 
 # Global tracker instance

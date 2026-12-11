@@ -355,7 +355,8 @@ function hideEmailDetails() {
 function exportEmails() {
     const csv = ['Email,Status,Type,Domain,SMTP Verified,First Seen,Last Validated,Validation Count'];
 
-    filteredEmails.forEach(email => {
+    // Only good emails are exported: valid and kept role-based
+    filteredEmails.filter(e => e.status === 'valid' || e.status === 'role_based').forEach(email => {
         csv.push([
             email.email,
             email.status,
