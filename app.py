@@ -27,7 +27,7 @@ except ImportError:  # pragma: no cover - optional dependency
 
 from modules.syntax_check import validate_syntax
 from modules.domain_check import validate_domain
-from modules.type_check import validate_type
+from modules.type_check import validate_type, is_high_risk_role
 from modules.smtp_check import validate_smtp
 from concurrent.futures import ThreadPoolExecutor
 from modules.smtp_check_async import validate_smtp_batch, validate_smtp_batch_with_progress, check_catchall_for_domains
@@ -137,14 +137,16 @@ def _ensure_request_id() -> Optional[str]:
     return request.request_id
 
 
-def _is_clean_result(result: Dict[str, Any]) -> bool:
-    """True only for deliverable emails that are neither disposable nor role-based."""
+def _result_bucket(result: Dict[str, Any]) -> str:
+    """Return 'clean', 'role_based' (kept separately) or 'dispose' for a result."""
     type_checks = result.get("checks", {}).get("type", {})
-    return (
-        bool(result.get("valid", False))
-        and not type_checks.get("is_disposable", False)
-        and not type_checks.get("is_role_based", False)
-    )
+    if not result.get("valid", False) or type_checks.get("is_disposable", False):
+        return "dispose"
+    if type_checks.get("is_role_based", False):
+        if type_checks.get("is_high_risk_role") or is_high_risk_role(result.get("email", "")):
+            return "dispose"
+        return "role_based"
+    return "clean"
 
 
 def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_smtp: bool = True):
@@ -207,18 +209,19 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                 validation_results.append(result)
 
                 type_checks = result.get("checks", {}).get("type", {})
-                if _is_clean_result(result):
+                bucket = _result_bucket(result)
+                if bucket == "clean":
                     valid += 1
+                elif bucket == "role_based":
+                    role_based += 1
                 if type_checks.get("is_disposable", False):
                     disposable += 1
-                if type_checks.get("is_role_based", False):
-                    role_based += 1
 
                 now = time.time()
                 if now - last_update_time < PROGRESS_UPDATE_INTERVAL and completed_precheck != total_emails:
                     continue
 
-                invalid = completed_precheck - valid
+                invalid = completed_precheck - valid - role_based
                 personal = valid
 
                 # Map phase 1 progress into the appropriate portion of the bar.
@@ -255,18 +258,14 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
 
         # If SMTP is disabled for this job (or globally), we can finish after pre-checks.
         if not effective_include_smtp:
-            final_valid = sum(1 for r in validation_results if _is_clean_result(r))
-            final_invalid = total_emails - final_valid
+            final_valid = sum(1 for r in validation_results if _result_bucket(r) == "clean")
+            final_role_based = sum(1 for r in validation_results if _result_bucket(r) == "role_based")
+            final_invalid = total_emails - final_valid - final_role_based
 
             final_disposable = sum(
                 1
                 for r in validation_results
                 if r.get("checks", {}).get("type", {}).get("is_disposable", False)
-            )
-            final_role_based = sum(
-                1
-                for r in validation_results
-                if r.get("checks", {}).get("type", {}).get("is_role_based", False)
             )
             final_personal = final_valid
 
@@ -441,18 +440,14 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                     )
 
         # After merging SMTP results, compute final stats and push one last update
-        final_valid = sum(1 for r in validation_results if _is_clean_result(r))
-        final_invalid = total_emails - final_valid
+        final_valid = sum(1 for r in validation_results if _result_bucket(r) == "clean")
+        final_role_based = sum(1 for r in validation_results if _result_bucket(r) == "role_based")
+        final_invalid = total_emails - final_valid - final_role_based
 
         final_disposable = sum(
             1
             for r in validation_results
             if r.get("checks", {}).get("type", {}).get("is_disposable", False)
-        )
-        final_role_based = sum(
-            1
-            for r in validation_results
-            if r.get("checks", {}).get("type", {}).get("is_role_based", False)
         )
         final_personal = final_valid
 
@@ -1355,6 +1350,7 @@ def validate_email_complete(email: str, include_smtp: bool = False) -> Dict[str,
         "type": {
             "is_disposable": type_result.get("is_disposable", False),
             "is_role_based": type_result.get("is_role_based", False),
+            "is_high_risk_role": type_result.get("is_high_risk_role", False),
             "email_type": type_result.get("email_type", "unknown"),
             "warnings": type_result.get("warnings", [])
         }
@@ -1531,7 +1527,7 @@ def get_emails():
             if data.get('valid') is None:
                 status = status or 'unknown'
             else:
-                status, _ = classify_email_status(data)
+                status, _ = classify_email_status(data, email)
 
             emails_data.append({
                 'email': email,
@@ -2948,7 +2944,8 @@ def webhook_validate():
                 integration_mode=integration_mode,
                 crm_vendor=crm_vendor,
                 job_id=job_id,
-                event=event_type
+                event=event_type,
+                include_role_based_in_clean=data.get('include_role_based_in_clean', False)
             )
 
         if file_results:

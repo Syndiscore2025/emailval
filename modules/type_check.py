@@ -30,6 +30,24 @@ ROLE_BASED_PREFIXES: Set[str] = {
     'customersupport', 'techsupport', 'tech', 'it', 'notifications'
 }
 
+# Role prefixes that never reach a decision-maker and carry high complaint /
+# spam-trap risk. These are always disposed; other role addresses (info@,
+# office@, sales@ ...) are kept in a separate role-based group.
+HIGH_RISK_ROLE_PREFIXES: Set[str] = {
+    'admin', 'administrator', 'support', 'help', 'webmaster', 'postmaster',
+    'hostmaster', 'noreply', 'no-reply', 'donotreply', 'do-not-reply',
+    'billing', 'hr', 'jobs', 'careers', 'press', 'media', 'legal', 'privacy',
+    'security', 'abuse', 'feedback', 'customerservice', 'customersupport',
+    'techsupport', 'tech', 'it', 'notifications'
+}
+
+
+def is_high_risk_role(email: str) -> bool:
+    """True if the email's local part is a high-risk role prefix."""
+    if not email or '@' not in email:
+        return False
+    return email.split('@')[0].strip().lower() in HIGH_RISK_ROLE_PREFIXES
+
 
 def validate_type(email: str) -> Dict[str, Any]:
     """
@@ -43,6 +61,7 @@ def validate_type(email: str) -> Dict[str, Any]:
         {
             "is_disposable": bool,
             "is_role_based": bool,
+            "is_high_risk_role": bool,
             "warnings": list of warning messages,
             "email_type": str (personal/role/disposable)
         }
@@ -54,6 +73,7 @@ def validate_type(email: str) -> Dict[str, Any]:
         return {
             "is_disposable": False,
             "is_role_based": False,
+            "is_high_risk_role": False,
             "warnings": ["Could not extract domain from email"],
             "email_type": "unknown"
         }
@@ -80,6 +100,7 @@ def validate_type(email: str) -> Dict[str, Any]:
     return {
         "is_disposable": is_disposable,
         "is_role_based": is_role_based,
+        "is_high_risk_role": local_part in HIGH_RISK_ROLE_PREFIXES,
         "warnings": warnings,
         "email_type": email_type
     }

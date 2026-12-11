@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import RLock
 
 from modules.json_store import json_file_lock, load_json_data, save_json_data_atomic
+from modules.type_check import is_high_risk_role
 from modules.runtime_state_backend import (
     get_runtime_state_table_name,
     postgres_transaction,
@@ -21,18 +22,21 @@ from modules.runtime_state_backend import (
 DB_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'email_history.json')
 
 
-def classify_email_status(record: Dict[str, Any]) -> tuple:
+def classify_email_status(record: Dict[str, Any], email: str = "") -> tuple:
     """Return (status, dispose_reason) for a tracked email record.
 
-    Only deliverable, non-disposable, non-role-based emails are "valid".
-    Everything else goes straight to the "disposable" bucket for deletion.
+    Deliverable personal emails are "valid". Low-risk role addresses
+    (info@, office@ ...) are kept as "role_based". Everything else goes
+    straight to the "disposable" bucket for deletion.
     """
     if record.get("valid") is not True:
         return "disposable", "invalid"
     if record.get("is_disposable"):
         return "disposable", "disposable"
     if record.get("is_role_based"):
-        return "disposable", "role_based"
+        if record.get("is_high_risk_role") or is_high_risk_role(email):
+            return "disposable", "role_high_risk"
+        return "role_based", None
     return "valid", None
 
 
@@ -309,7 +313,7 @@ class EmailTracker:
                         record["checks"] = validation_data.get('checks', {})
 
                         # Update high-level status for admin filtering
-                        record["status"], record["dispose_reason"] = classify_email_status(record)
+                        record["status"], record["dispose_reason"] = classify_email_status(record, email_lower)
 
                     updated_count += 1
                 else:
@@ -333,7 +337,7 @@ class EmailTracker:
                         email_record["last_validated"] = timestamp
                         email_record["checks"] = validation_data.get('checks', {})
 
-                        email_record["status"], email_record["dispose_reason"] = classify_email_status(email_record)
+                        email_record["status"], email_record["dispose_reason"] = classify_email_status(email_record, email_lower)
                     else:
                         email_record["valid"] = None
                         email_record["type"] = "unknown"

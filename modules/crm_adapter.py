@@ -7,12 +7,26 @@ Provides standardized request/response formats for CRM integrations
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 
+from .type_check import is_high_risk_role
+
 
 INTEGRATION_CONTRACT_VERSION = 'v1'
 
-# Verdicts that are never returned to a CRM: these emails (and records left
-# with no usable email) are withheld from every response.
+# Lists that are never returned to a CRM. Invalid/disposable emails (including
+# high-risk role addresses) are always withheld; low-risk role-based emails are
+# only delivered, via the clean list, when include_role_based_in_clean is set.
 BAD_VERDICTS = ('invalid', 'disposable', 'role_based')
+
+
+def _is_high_risk_role_result(result: Dict[str, Any]) -> bool:
+    type_checks = result.get('checks', {}).get('type', {})
+    return bool(type_checks.get('is_high_risk_role')) or is_high_risk_role(result.get('email') or '')
+
+
+def _withheld_verdicts(include_role_based_in_clean: bool) -> tuple:
+    if include_role_based_in_clean:
+        return ('invalid', 'disposable')
+    return BAD_VERDICTS
 
 
 def build_contract_metadata(response_format: str = 'standard') -> Dict[str, str]:
@@ -35,7 +49,8 @@ def segregate_validation_results(
     Args:
         validation_results: List of validation results
         include_catchall_in_clean: Whether to include catch-all emails in clean list
-        include_role_based_in_clean: Ignored; role-based emails are never clean
+        include_role_based_in_clean: Whether to include low-risk role-based emails
+            in clean list (high-risk role addresses are always disposable)
 
     Returns:
         Dict with segregated lists: clean, catchall, invalid, disposable, role_based
@@ -61,7 +76,7 @@ def segregate_validation_results(
         # Categorize email
         if not is_valid:
             segregated['invalid'].append(result)
-        elif is_disposable:
+        elif is_disposable or (is_role_based and _is_high_risk_role_result(result)):
             segregated['disposable'].append(result)
         elif is_catchall:
             segregated['catchall'].append(result)
@@ -70,6 +85,9 @@ def segregate_validation_results(
                 segregated['clean'].append(result)
         elif is_role_based:
             segregated['role_based'].append(result)
+            # Optionally include in clean list
+            if include_role_based_in_clean:
+                segregated['clean'].append(result)
         else:
             # Valid, non-catchall, non-disposable, non-role-based
             segregated['clean'].append(result)
@@ -109,11 +127,14 @@ def _get_verdict(enriched_result: Dict[str, Any]) -> str:
     if enriched_result.get('status') == 'invalid':
         return 'invalid'
     checks = enriched_result.get('checks', {})
+    is_role_based = checks.get('type', {}).get('is_role_based')
     if checks.get('type', {}).get('is_disposable'):
+        return 'disposable'
+    if is_role_based and _is_high_risk_role_result(enriched_result):
         return 'disposable'
     if enriched_result.get('is_catchall'):
         return 'catchall'
-    if checks.get('type', {}).get('is_role_based'):
+    if is_role_based:
         return 'role_based'
     return 'clean'
 
@@ -133,6 +154,7 @@ def _pick_best_email(email_results: List[Dict[str, Any]]) -> Optional[str]:
 
 def _build_records_by_id(
     enriched_results: List[Dict[str, Any]],
+    include_role_based_in_clean: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Group enriched email-level results by their CRM record_id.
 
@@ -146,10 +168,11 @@ def _build_records_by_id(
     - email_count
     """
     records_by_id: Dict[str, Dict[str, Any]] = {}
+    withheld = _withheld_verdicts(include_role_based_in_clean)
 
     for result in enriched_results:
         rec_id = result.get('crm_record_id')
-        if not rec_id or _get_verdict(result) in BAD_VERDICTS:
+        if not rec_id or _get_verdict(result) in withheld:
             continue
 
         if rec_id not in records_by_id:
@@ -220,7 +243,8 @@ def build_crm_response(
     integration_mode: str = 'crm',
     crm_vendor: str = 'other',
     job_id: Optional[str] = None,
-    event: str = 'validation.completed'
+    event: str = 'validation.completed',
+    include_role_based_in_clean: bool = False
 ) -> Dict[str, Any]:
     """Build standardized CRM-friendly response.
 
@@ -231,6 +255,7 @@ def build_crm_response(
         crm_vendor: CRM vendor identifier
         job_id: Optional job ID for async operations
         event: Event type (validation.completed, validation.failed)
+        include_role_based_in_clean: Whether to return low-risk role-based records
 
     Returns:
         Standardized CRM response with record mapping
@@ -274,7 +299,8 @@ def build_crm_response(
 
     # Build summary with catch-all count
     catchall_count = sum(1 for r in records if r.get('is_catchall', False))
-    kept_records = [r for r in records if _get_verdict(r) not in BAD_VERDICTS]
+    withheld = _withheld_verdicts(include_role_based_in_clean)
+    kept_records = [r for r in records if _get_verdict(r) not in withheld]
 
     summary = {
         'total': len(records),
@@ -413,7 +439,7 @@ def build_segregated_crm_response(
     )
 
     # Group results by CRM record_id (populated when crm_context is provided)
-    records_by_id = _build_records_by_id(enriched_results)
+    records_by_id = _build_records_by_id(enriched_results, include_role_based_in_clean)
 
     # Build summary
     summary = {
@@ -425,10 +451,11 @@ def build_segregated_crm_response(
         'role_based': len(segregated['role_based']),
         'valid': sum(1 for r in enriched_results if r['status'] == 'valid'),
         'record_count': len(records_by_id),
-        'removed': sum(len(segregated[v]) for v in BAD_VERDICTS),
+        'removed': sum(len(segregated[v]) for v in _withheld_verdicts(include_role_based_in_clean)),
     }
 
-    # Bad emails are counted above but never delivered to the CRM
+    # Withheld emails are counted above but their lists are never delivered;
+    # opted-in role-based emails reach the CRM through the clean list only.
     for verdict in BAD_VERDICTS:
         segregated[verdict] = []
 

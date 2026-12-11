@@ -86,6 +86,7 @@ function filterEmails() {
  */
 function updateStats() {
     const validCount = allEmails.filter(e => e.status === 'valid').length;
+    const roleCount = allEmails.filter(e => e.status === 'role_based').length;
     const disposableCount = allEmails.filter(
         e => e.status === 'disposable' || e.type === 'disposable'
     ).length;
@@ -93,6 +94,7 @@ function updateStats() {
 
     document.getElementById('total-count').textContent = allEmails.length;
     document.getElementById('valid-count').textContent = validCount;
+    document.getElementById('role-count').textContent = roleCount;
     const showingEl = document.getElementById('showing-count');
     if (showingEl) {
         showingEl.textContent = filteredEmails.length;

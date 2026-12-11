@@ -662,7 +662,7 @@ function displayBulkResults(data) {
                 ${(summary.role_based || 0) > 0 ? `
                 <div class="stat-card">
                     <div class="stat-value warning">${summary.role_based}</div>
-                    <div class="stat-label">Role-Based</div>
+                    <div class="stat-label">Role-Based (kept separately)</div>
                 </div>
                 ` : ''}
                 ${(summary.catchall || 0) > 0 ? `

@@ -378,7 +378,29 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
         self.assertEqual(job['invalid_count'], 30)
         self.assertEqual(job['disposable_count'], 5)
 
-    def test_tracker_sends_invalid_disposable_and_role_based_to_dispose_bucket(self):
+    def test_background_counts_split_clean_kept_role_and_disposed(self):
+        def make(email, valid=True, role=False):
+            return {'email': email, 'valid': valid,
+                    'checks': {'type': {'is_disposable': False, 'is_role_based': role}}}
+
+        fixtures = {
+            'jane@acme.com': make('jane@acme.com'),
+            'info@acme.com': make('info@acme.com', role=True),
+            'office@acme.com': make('office@acme.com', role=True),
+            'noreply@acme.com': make('noreply@acme.com', role=True),
+            'bad@nowhere.invalid': make('bad@nowhere.invalid', valid=False),
+        }
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        job_id = job_tracker.create_job(len(fixtures))
+
+        with patch.object(app_module, 'get_job_tracker', return_value=job_tracker), \
+                patch.object(app_module, 'validate_email_complete', side_effect=lambda e, include_smtp=False: fixtures[e]):
+            app_module.run_smtp_validation_background(job_id, list(fixtures), DummyTracker(), include_smtp=False)
+
+        job = job_tracker.get_job(job_id)
+        self.assertEqual((job['valid_count'], job['role_based_count'], job['invalid_count']), (1, 2, 2))
+
+    def test_tracker_keeps_low_risk_role_and_disposes_bad_and_high_risk_role(self):
         tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
 
         def result(email, valid, disposable=False, role=False):
@@ -390,28 +412,32 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             result('bad@nowhere.invalid', False),
             result('temp@mailinator.com', True, disposable=True),
             result('info@example.com', True, role=True),
+            result('noreply@example.com', True, role=True),
         ]
         tracker.track_emails([r['email'] for r in results], results)
 
         records = tracker.data['emails']
-        self.assertEqual(records['good@example.com']['status'], 'valid')
         self.assertEqual(
-            {e: (records[e]['status'], records[e]['dispose_reason']) for e in list(records)[1:]},
+            {e: (r['status'], r['dispose_reason']) for e, r in records.items()},
             {
+                'good@example.com': ('valid', None),
                 'bad@nowhere.invalid': ('disposable', 'invalid'),
                 'temp@mailinator.com': ('disposable', 'disposable'),
-                'info@example.com': ('disposable', 'role_based'),
+                'info@example.com': ('role_based', None),
+                'noreply@example.com': ('disposable', 'role_high_risk'),
             },
         )
 
     def test_crm_responses_never_include_bad_emails_or_records(self):
-        def result(email, valid, role=False, disposable=False):
+        def result(email, valid, role=False, disposable=False, catchall=False):
             return {'email': email, 'valid': valid, 'errors': [],
-                    'checks': {'type': {'is_disposable': disposable, 'is_role_based': role}}}
+                    'checks': {'type': {'is_disposable': disposable, 'is_role_based': role},
+                               'catchall': {'is_catchall': catchall}}}
 
         results = [
             result('alice@acme.com', True),
             result('info@acme.com', True, role=True),
+            result('support@acme.com', True, role=True, catchall=True),
             result('bob@nowhere.invalid', False),
             result('temp@mailinator.com', True, disposable=True),
         ]
@@ -419,24 +445,33 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             {'record_id': 'rec_1', 'emails': ['alice@acme.com', 'info@acme.com']},
             {'record_id': 'rec_2', 'email': 'bob@nowhere.invalid'},
             {'record_id': 'rec_3', 'email': 'temp@mailinator.com'},
+            {'record_id': 'rec_4', 'email': 'support@acme.com'},
         ]
 
-        segregated = build_segregated_crm_response(
-            results, crm_context, include_role_based_in_clean=True,
-        )
+        segregated = build_segregated_crm_response(results, crm_context)
         self.assertEqual([r['email'] for r in segregated['lists']['clean']], ['alice@acme.com'])
-        for bucket in ('invalid', 'disposable', 'role_based'):
+        for bucket in ('invalid', 'disposable', 'role_based', 'catchall'):
             self.assertEqual(segregated['lists'][bucket], [])
-        self.assertEqual(segregated['summary']['removed'], 3)
+        self.assertEqual(segregated['summary']['role_based'], 1)
+        self.assertEqual(segregated['summary']['disposable'], 2)
+        self.assertEqual(segregated['summary']['removed'], 4)
         self.assertEqual(list(segregated['records_by_id']), ['rec_1'])
         self.assertEqual(
             [e['email'] for e in segregated['records_by_id']['rec_1']['email_results']],
             ['alice@acme.com'],
         )
 
+        opted_in = build_segregated_crm_response(results, crm_context, include_role_based_in_clean=True)
+        self.assertEqual([r['email'] for r in opted_in['lists']['clean']], ['alice@acme.com', 'info@acme.com'])
+        self.assertEqual(opted_in['lists']['role_based'], [])
+        self.assertEqual(opted_in['summary']['removed'], 3)
+        self.assertEqual(list(opted_in['records_by_id']), ['rec_1'])
+
         standard = build_crm_response(results, crm_context)
         self.assertEqual([r['email'] for r in standard['records']], ['alice@acme.com'])
-        self.assertEqual(standard['summary']['removed'], 3)
+        self.assertEqual(standard['summary']['removed'], 4)
+        standard_opted_in = build_crm_response(results, crm_context, include_role_based_in_clean=True)
+        self.assertEqual([r['email'] for r in standard_opted_in['records']], ['alice@acme.com', 'info@acme.com'])
 
     def test_api_key_manager_refreshes_before_write_across_instances(self):
         db_file = os.path.join(self.temp_dir.name, 'api_keys.json')
