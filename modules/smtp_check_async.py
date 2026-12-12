@@ -8,6 +8,7 @@ import smtplib
 import socket
 import os
 import time
+from collections import Counter
 from typing import Dict, Any, Optional, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from .utils import extract_domain
@@ -237,10 +238,43 @@ def validate_smtp_batch(emails: List[str], max_workers: int = 50, timeout: int =
     return results
 
 
+def smtp_port_reachable(
+    email_domain_map: Dict[str, Dict[str, Any]],
+    timeout: float = 4.0,
+    max_hosts: int = 5,
+) -> bool:
+    """Return False when no mail server can be reached on port 25.
+
+    Tries a plain TCP connection to the most common MX hosts in the list.
+    Hosting providers that block outbound port 25 make every SMTP and
+    catch-all check time out, so callers can skip those phases up front.
+    """
+    host_counts: Counter = Counter()
+    for domain_info in email_domain_map.values():
+        mx_records = domain_info.get("mx_records") or []
+        if domain_info.get("valid") and mx_records:
+            host_counts[mx_records[0].rstrip(".")] += 1
+
+    hosts = [host for host, _ in host_counts.most_common(max_hosts)]
+    if not hosts:
+        return True
+
+    def _can_connect(host: str) -> bool:
+        try:
+            with socket.create_connection((host, 25), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=len(hosts)) as executor:
+        return any(executor.map(_can_connect, hosts))
+
+
 def check_catchall_for_domains(
     email_domain_map: Dict[str, Dict[str, Any]],
     timeout: int = 3,
-    sender: Optional[str] = None
+    sender: Optional[str] = None,
+    progress_callback=None,
 ) -> Dict[str, Dict[str, Any]]:
     """Check catch-all status for unique domains in the email list
 
@@ -251,6 +285,7 @@ def check_catchall_for_domains(
         email_domain_map: Map of email -> domain info (from phase 1)
         timeout: SMTP connection timeout
         sender: Email address to use as sender
+        progress_callback: Optional callable(done, total) invoked per probed domain
 
     Returns:
         Dictionary mapping domain -> catch-all result
@@ -304,7 +339,9 @@ def check_catchall_for_domains(
         workers = min(len(to_probe), max(1, int(os.getenv("CATCHALL_MAX_WORKERS", "10"))))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {executor.submit(_probe, d, mx): d for d, mx in to_probe.items()}
-            for future in as_completed(futures):
+            for done, future in enumerate(as_completed(futures), start=1):
+                if progress_callback:
+                    progress_callback(done, len(futures))
                 domain = futures[future]
                 result = future.result()
                 catchall_results[domain] = result

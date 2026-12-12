@@ -377,6 +377,7 @@ async function uploadFiles() {
                         // Update data with final counts from progress
                         const finalData = {
                             ...data,
+                            validation_note: progress.notice || data.validation_note,
                             validation_summary: {
                                 valid: progress.valid_count || 0,
                                 invalid: progress.invalid_count || 0,
@@ -534,6 +535,7 @@ function startJobStatusPolling(jobId, initialData) {
 
                     const finalData = {
                         ...initialData,
+                        validation_note: progress.notice || initialData.validation_note,
                         validation_summary: {
                             valid: validCount,
                             invalid: invalidCount,
@@ -604,7 +606,7 @@ function displayBulkResults(data) {
             <!-- Large File Processing Note -->
             ${data.validation_note ? `
                 <div class="suggestion-box mb-3" style="background-color: rgba(59, 130, 246, 0.1); border-color: var(--primary);">
-                    <strong style="color: var(--primary);">ℹ️ Large Dataset:</strong><br>
+                    <strong style="color: var(--primary);">ℹ️ Note:</strong><br>
                     <span style="color: var(--text-primary);">
                         ${data.validation_note}
                     </span>

@@ -30,7 +30,12 @@ from modules.domain_check import validate_domain
 from modules.type_check import validate_type, is_high_risk_role
 from modules.smtp_check import validate_smtp
 from concurrent.futures import ThreadPoolExecutor
-from modules.smtp_check_async import validate_smtp_batch, validate_smtp_batch_with_progress, check_catchall_for_domains
+from modules.smtp_check_async import (
+    validate_smtp_batch,
+    validate_smtp_batch_with_progress,
+    check_catchall_for_domains,
+    smtp_port_reachable,
+)
 from modules.file_parser import parse_file
 from modules.utils import normalize_email, create_validation_result, calculate_deliverability_score, get_deliverability_rating
 from modules.email_tracker import get_tracker, classify_email_status
@@ -97,6 +102,11 @@ SMTP_ENABLED = os.getenv("SMTP_ENABLED", "false").lower() == "true"
 APP_VERSION = os.getenv("APP_VERSION", "1.0.0")
 APP_START_TIME = time.time()
 PROGRESS_UPDATE_INTERVAL = 1.0
+SMTP_UNREACHABLE_NOTICE = (
+    "SMTP mailbox and catch-all checks were skipped: this server cannot connect to "
+    "mail servers (outbound port 25 is blocked by the hosting provider). Results are "
+    "based on syntax, domain and email-type checks."
+)
 
 DEFAULT_SECRET_KEY = 'dev-secret-key-change-in-production'
 REQUEST_ID_HEADER = 'X-Request-ID'
@@ -170,12 +180,15 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
         job_tracker.complete_job(job_id, success=True)
         return
 
+    # Share of the progress bar given to each phase.
     if effective_include_smtp:
-        PRECHECK_WEIGHT = 0.4
-        SMTP_WEIGHT = 0.6
+        PRECHECK_WEIGHT = 0.2
+        SMTP_WEIGHT = 0.5
+        CATCHALL_WEIGHT = 0.3
     else:
         PRECHECK_WEIGHT = 1.0
         SMTP_WEIGHT = 0.0
+        CATCHALL_WEIGHT = 0.0
 
     start_time = time.time()
 
@@ -231,10 +244,11 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                 else:
                     progress_fraction = completed_precheck / total_emails
 
-                # Update job tracker with actual count of emails processed so far
+                # Without SMTP this is the actual count; with SMTP it is this
+                # phase's share of the bar so later phases never move it backwards.
                 job_tracker.update_progress(
                     job_id,
-                    completed_precheck,  # Actual count, not weighted fraction
+                    int(total_emails * progress_fraction) if effective_include_smtp else completed_precheck,
                     valid,
                     invalid,
                     disposable,
@@ -255,6 +269,33 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
             'job_id': job_id,
             'emails_validated': len(validation_results)
         })
+
+        # Build a mapping of email -> domain info from phase 1 so the SMTP
+        # phase can reuse DNS/MX results instead of repeating DNS lookups in
+        # every worker thread. This reduces external DNS load and makes the
+        # SMTP phase more predictable on Render.
+        email_domain_map: Dict[str, Dict[str, Any]] = {}
+        for result in validation_results:
+            email = result.get("email")
+            if not email:
+                continue
+            domain_checks = result.get("checks", {}).get("domain", {})
+            email_domain_map[email] = {
+                "valid": domain_checks.get("valid", False),
+                "has_mx": domain_checks.get("has_mx", False),
+                "has_a": domain_checks.get("has_a", False),
+                "mx_records": domain_checks.get("mx_records", []),
+                "errors": domain_checks.get("errors", []),
+            }
+
+        # If this server cannot reach mail servers at all (many hosts block
+        # outbound port 25), every SMTP and catch-all check would only time
+        # out. Skip those phases instead of waiting hours for no result.
+        job_notice = None
+        if effective_include_smtp and not smtp_port_reachable(email_domain_map):
+            effective_include_smtp = False
+            job_notice = SMTP_UNREACHABLE_NOTICE
+            logger.warning("SMTP phase skipped: mail servers unreachable on port 25", extra={'job_id': job_id})
 
         # If SMTP is disabled for this job (or globally), we can finish after pre-checks.
         if not effective_include_smtp:
@@ -295,7 +336,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
             }
             tracker.track_emails(emails_to_validate, validation_results, session_info)
 
-            job_tracker.complete_job(job_id, success=True)
+            job_tracker.complete_job(job_id, success=True, notice=job_notice)
             logger.info("Pre-check-only validation complete", extra={
                 'job_id': job_id,
                 'duration_ms': duration_ms,
@@ -303,65 +344,29 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
             })
             return
 
-        # Build a mapping of email -> domain info from phase 1 so the SMTP
-        # phase can reuse DNS/MX results instead of repeating DNS lookups in
-        # every worker thread. This reduces external DNS load and makes the
-        # SMTP phase more predictable on Render.
-        email_domain_map: Dict[str, Dict[str, Any]] = {}
-        for result in validation_results:
-            email = result.get("email")
-            if not email:
-                continue
-            domain_checks = result.get("checks", {}).get("domain", {})
-            email_domain_map[email] = {
-                "valid": domain_checks.get("valid", False),
-                "has_mx": domain_checks.get("has_mx", False),
-                "has_a": domain_checks.get("has_a", False),
-                "mx_records": domain_checks.get("mx_records", []),
-                "errors": domain_checks.get("errors", []),
-            }
+        # ----------------------------------------------
+        # Phases 2 and 3: SMTP and catch-all, with progress
+        # ----------------------------------------------
+        phase_last_update = [0.0]
 
-        # ---------------------------------
-        # Phase 2: SMTP checks with progress
-        # ---------------------------------
-        valid_precheck = valid
-        invalid_precheck = total_emails - valid_precheck
-        smtp_last_update = [0.0]
+        def report_phase_progress(done, total, base, weight):
+            """Map SMTP / catch-all progress onto the overall bar.
 
-        def progress_callback(completed_smtp, total_smtp):
-            """Update job progress during SMTP phase.
-
-            We treat phase 1 as 40% of the work and phase 2 as 60%.
-            This keeps the progress bar moving smoothly for large files.
+            Only the overall counter is updated; detailed stats stay as they
+            were after the pre-checks until final results exist. The bar is
+            held below 100% until the job's final update, so the UI never
+            shows 100% while work is still running.
             """
             now = time.time()
-            if now - smtp_last_update[0] < PROGRESS_UPDATE_INTERVAL and completed_smtp != total_smtp:
+            if now - phase_last_update[0] < PROGRESS_UPDATE_INTERVAL and done != total:
                 return
-            smtp_last_update[0] = now
+            phase_last_update[0] = now
 
-            # Phase 1 is fully done at this point
-            precheck_progress = PRECHECK_WEIGHT
-            smtp_progress = SMTP_WEIGHT * (completed_smtp / max(total_smtp, 1))
-            total_progress_fraction = min(1.0, precheck_progress + smtp_progress)
-
-            effective_validated = int(total_emails * total_progress_fraction)
-
-            # Only update the overall progress counter here; keep detailed
-            # stats (valid/invalid/etc.) from the pre-check phase until we
-            # have final SMTP results.
+            fraction = base + weight * (done / max(total, 1))
             job_tracker.update_progress(
                 job_id,
-                effective_validated,
+                max(0, min(total_emails - 1, int(total_emails * fraction))),
             )
-
-            logger.debug("SMTP validation progress", extra={
-                'job_id': job_id,
-                'completed_smtp': completed_smtp,
-                'total_smtp': total_smtp,
-                'progress_percent': round(total_progress_fraction * 100, 1),
-                'precheck_valid': valid_precheck,
-                'precheck_invalid': invalid_precheck
-            })
 
         max_smtp_workers_env = os.getenv("SMTP_MAX_WORKERS")
         try:
@@ -385,7 +390,8 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
             max_workers=max_smtp_workers,
             timeout=3,
             sender=None,
-            progress_callback=progress_callback,
+            progress_callback=lambda done, total: report_phase_progress(
+                done, total, PRECHECK_WEIGHT, SMTP_WEIGHT),
             email_domain_map=email_domain_map,
         )
         logger.info("SMTP validation complete", extra={
@@ -398,7 +404,9 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
         catchall_results = check_catchall_for_domains(
             email_domain_map,
             timeout=3,
-            sender=None
+            sender=None,
+            progress_callback=lambda done, total: report_phase_progress(
+                done, total, PRECHECK_WEIGHT + SMTP_WEIGHT, CATCHALL_WEIGHT),
         )
         logger.info("Catch-all check complete", extra={
             'job_id': job_id,
@@ -2121,6 +2129,7 @@ def stream_job_progress(job_id):
                 "role_based_count": job.get("role_based_count", 0),
                 "personal_count": job.get("personal_count", 0),
                 "catchall_count": job.get("catchall_count", 0),
+                "notice": job.get("notice"),
                 "progress_percent": job_tracker.get_progress_percent(job_id),
                 "time_remaining_seconds": job_tracker.estimate_time_remaining(job_id)
             }

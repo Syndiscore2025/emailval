@@ -250,8 +250,8 @@ class JobTracker:
                         self.jobs[job_id]["status"] = "running"
                     self._save_jobs()
 
-    def complete_job(self, job_id: str, success: bool = True, error: str = None):
-        """Mark job as completed"""
+    def complete_job(self, job_id: str, success: bool = True, error: str = None, notice: str = None):
+        """Mark job as completed, optionally with a user-facing notice"""
         with self.lock:
             if self._use_postgres():
                 self._ensure_postgres_table()
@@ -265,6 +265,8 @@ class JobTracker:
                         job["completed_at"] = datetime.now().isoformat()
                         if error:
                             job["error"] = error
+                        if notice:
+                            job["notice"] = notice
                         self._postgres_save_job(cursor, job_id, job)
                 return
 
@@ -279,6 +281,8 @@ class JobTracker:
                     self.jobs[job_id]["completed_at"] = datetime.now().isoformat()
                     if error:
                         self.jobs[job_id]["error"] = error
+                    if notice:
+                        self.jobs[job_id]["notice"] = notice
                     self._save_jobs()
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:

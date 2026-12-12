@@ -401,6 +401,97 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
         job = job_tracker.get_job(job_id)
         self.assertEqual((job['valid_count'], job['role_based_count'], job['invalid_count']), (1, 2, 2))
 
+    def test_smtp_port_reachable_detects_blocked_and_open_port(self):
+        from modules import smtp_check_async
+
+        domain_map = {
+            'a@one.com': {'valid': True, 'mx_records': ['mx.one.com.']},
+            'b@two.com': {'valid': True, 'mx_records': ['mx.two.com.']},
+            'c@bad.com': {'valid': False, 'mx_records': []},
+        }
+
+        with patch.object(smtp_check_async.socket, 'create_connection', side_effect=OSError('timed out')) as connect:
+            self.assertFalse(smtp_check_async.smtp_port_reachable(domain_map))
+        self.assertEqual({c.args[0] for c in connect.call_args_list}, {('mx.one.com', 25), ('mx.two.com', 25)})
+
+        def only_two_open(address, timeout=None):
+            if address[0] == 'mx.two.com':
+                return MagicMock()
+            raise OSError('timed out')
+
+        with patch.object(smtp_check_async.socket, 'create_connection', side_effect=only_two_open):
+            self.assertTrue(smtp_check_async.smtp_port_reachable(domain_map))
+
+    @staticmethod
+    def _valid_result_with_mx(email, include_smtp=False):
+        return {
+            'email': email,
+            'valid': True,
+            'checks': {
+                'type': {'is_disposable': False, 'is_role_based': False},
+                'domain': {'valid': True, 'has_mx': True, 'mx_records': ['mx.acme.com.']},
+            },
+        }
+
+    def test_background_skips_smtp_phases_when_mail_servers_unreachable(self):
+        emails = ['jane@acme.com', 'bob@acme.com']
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        job_id = job_tracker.create_job(len(emails))
+
+        with patch.object(app_module, 'SMTP_ENABLED', True), \
+                patch.object(app_module, 'get_job_tracker', return_value=job_tracker), \
+                patch.object(app_module, 'validate_email_complete', side_effect=self._valid_result_with_mx), \
+                patch.object(app_module, 'smtp_port_reachable', return_value=False), \
+                patch.object(app_module, 'validate_smtp_batch_with_progress') as smtp_batch, \
+                patch.object(app_module, 'check_catchall_for_domains') as catchall:
+            app_module.run_smtp_validation_background(job_id, emails, DummyTracker(), include_smtp=True)
+
+        smtp_batch.assert_not_called()
+        catchall.assert_not_called()
+        job = job_tracker.get_job(job_id)
+        self.assertEqual(job['status'], 'completed')
+        self.assertEqual((job['validated_count'], job['valid_count']), (2, 2))
+        self.assertEqual(job['notice'], app_module.SMTP_UNREACHABLE_NOTICE)
+
+    def test_background_progress_stays_below_total_until_smtp_and_catchall_finish(self):
+        emails = [f'user{i}@acme.com' for i in range(10)]
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        job_id = job_tracker.create_job(len(emails))
+        seen = []
+        real_update = job_tracker.update_progress
+
+        def recording_update(job, validated_count, *args, **kwargs):
+            seen.append(validated_count)
+            return real_update(job, validated_count, *args, **kwargs)
+
+        def fake_smtp(batch, progress_callback=None, **kwargs):
+            for done in range(1, len(batch) + 1):
+                progress_callback(done, len(batch))
+            return {e: {'valid': True, 'mailbox_exists': True, 'skipped': False} for e in batch}
+
+        def fake_catchall(domain_map, progress_callback=None, **kwargs):
+            for done in range(1, 4):
+                progress_callback(done, 3)
+            return {}
+
+        with patch.object(app_module, 'SMTP_ENABLED', True), \
+                patch.object(app_module, 'PROGRESS_UPDATE_INTERVAL', 0), \
+                patch.object(app_module, 'get_job_tracker', return_value=job_tracker), \
+                patch.object(job_tracker, 'update_progress', side_effect=recording_update), \
+                patch.object(app_module, 'validate_email_complete', side_effect=self._valid_result_with_mx), \
+                patch.object(app_module, 'smtp_port_reachable', return_value=True), \
+                patch.object(app_module, 'validate_smtp_batch_with_progress', side_effect=fake_smtp), \
+                patch.object(app_module, 'check_catchall_for_domains', side_effect=fake_catchall):
+            app_module.run_smtp_validation_background(job_id, emails, DummyTracker(), include_smtp=True)
+
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(seen[-1], 10)
+        self.assertTrue(all(count < 10 for count in seen[:-1]))
+        self.assertGreater(len(set(seen)), 5)
+        job = job_tracker.get_job(job_id)
+        self.assertEqual(job['status'], 'completed')
+        self.assertIsNone(job.get('notice'))
+
     def test_tracker_keeps_low_risk_role_and_disposes_bad_and_high_risk_role(self):
         tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
 
