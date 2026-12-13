@@ -1127,6 +1127,51 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             ['info@acme.com', 'role_based', 'role'],
         ])
 
+    def test_upload_with_smtp_on_blocked_host_finishes_and_shows_clean_list(self):
+        os.environ['API_AUTH_ENABLED'] = 'false'
+        tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        leads = (b'Name,Email\nJane,jane@acme.com\nFront Desk,info@acme.com\n'
+                 b'Robot,noreply@acme.com\nGone,bad@gone-example.com\nNo Email,\n')
+
+        def fake_validate(email, include_smtp=False):
+            role = email.split('@')[0] in ('info', 'noreply')
+            valid = email != 'bad@gone-example.com'
+            return {'email': email, 'valid': valid, 'checks': {
+                'type': {'is_disposable': False, 'is_role_based': role,
+                         'email_type': 'role' if role else 'personal'},
+                'domain': {'valid': valid, 'has_mx': valid, 'mx_records': ['mx.acme.com.'] if valid else []},
+            }}
+
+        with patch.object(app_module, 'SMTP_ENABLED', True), \
+                patch.object(app_module, 'get_tracker', return_value=tracker), \
+                patch.object(app_module, 'get_job_tracker', return_value=job_tracker), \
+                patch.object(app_module, 'validate_email_complete', side_effect=fake_validate), \
+                patch.object(app_module, 'smtp_port_reachable', return_value=False), \
+                patch.object(app_module, 'dispatch_validation_job', side_effect=lambda func, **kwargs: func()):
+            client = app_module.app.test_client()
+            upload = client.post(
+                '/upload',
+                data={'files[]': (io.BytesIO(leads), 'leads.csv'), 'validate': 'true', 'include_smtp': 'true'},
+                content_type='multipart/form-data',
+            )
+            job_id = upload.get_json()['job_id']
+            stream = client.get(f'/api/jobs/{job_id}/stream').get_data(as_text=True)
+            preview = client.get(f'/api/jobs/{job_id}/export?format=json&limit=1').get_json()
+
+        self.assertEqual(upload.get_json()['total_emails_found'], 4)
+        final = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith('data: ')][-1]
+        self.assertEqual(final['status'], 'done')
+        self.assertEqual(final['progress_percent'], 100)
+        self.assertEqual(
+            (final['valid_count'], final['role_based_count'], final['invalid_count']), (1, 1, 2))
+        self.assertEqual(final['notice'], app_module.SMTP_UNREACHABLE_NOTICE)
+        self.assertEqual(preview, {
+            'job_id': job_id,
+            'total': 2,
+            'emails': [{'email': 'jane@acme.com', 'status': 'valid', 'type': 'personal'}],
+        })
+
     def test_webhook_endpoint_reuses_response_for_idempotency_key(self):
         os.environ['API_AUTH_ENABLED'] = 'false'
 

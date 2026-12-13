@@ -684,9 +684,12 @@ function displayBulkResults(data) {
                     ${fileResults.length > 0 ? `• ${fileResults.map(f => escapeHtml(f.filename)).join(', ')}` : ''}
                 </div>
                 <button class="btn btn-primary" onclick="exportResults()" style="white-space: nowrap;">
-                    📥 Export CSV
+                    📥 Download Clean List (CSV)
                 </button>
             </div>
+
+            <!-- Clean list for this upload (filled in by loadCleanListPreview) -->
+            <div id="cleanListPreview" class="mt-4"></div>
 
             <!-- Results Table (first 100) -->
             ${results.length > 0 ? `
@@ -735,6 +738,51 @@ function displayBulkResults(data) {
 
     container.innerHTML = html;
     container.classList.remove('hidden');
+    loadCleanListPreview();
+}
+
+// Show the clean emails (valid and kept role-based) from the upload that just finished
+async function loadCleanListPreview() {
+    const target = document.getElementById('cleanListPreview');
+    if (!target || !state.lastJobId) return;
+
+    try {
+        const response = await fetch(`/api/jobs/${encodeURIComponent(state.lastJobId)}/export?format=json&limit=100`);
+        if (!response.ok) {
+            throw new Error(`status ${response.status}`);
+        }
+        const data = await response.json();
+
+        if (!data.total) {
+            target.innerHTML = '<p style="color: var(--text-muted);">No clean emails in this upload.</p>';
+            return;
+        }
+
+        target.innerHTML = `
+            <h4 class="mb-2">Clean List (showing ${data.emails.length} of ${data.total})</h4>
+            <div style="overflow-x: auto;">
+                <table class="results-table">
+                    <thead><tr><th>Email</th><th>Status</th><th>Type</th></tr></thead>
+                    <tbody>
+                        ${data.emails.map(item => `
+                            <tr>
+                                <td>${escapeHtml(item.email)}</td>
+                                <td><span class="badge ${item.status === 'valid' ? 'badge-success' : 'badge-warning'}">
+                                    ${item.status === 'valid' ? 'Valid' : 'Role-based (kept)'}
+                                </span></td>
+                                <td>${escapeHtml(item.type || '')}</td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            </div>
+            <p class="mt-2" style="color: var(--text-muted); font-size: 0.875rem;">
+                Use "Download Clean List (CSV)" above for all ${data.total} emails. The full list is also under Admin → Emails.
+            </p>
+        `;
+    } catch (error) {
+        target.innerHTML = `<p class="text-error">Could not load the clean list (${escapeHtml(error.message)}). It is still available under Admin → Emails.</p>`;
+    }
 }
 
 // Export results as CSV

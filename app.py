@@ -2093,10 +2093,27 @@ def _good_emails_csv_response(good_emails: List[Dict[str, Any]], filename: str):
 @app.route('/api/jobs/<job_id>/export', methods=['GET'])
 @require_api_key
 def export_job_good_emails(job_id):
-    """Download the good emails (valid and kept role-based) from one upload job as CSV."""
+    """Return the good emails (valid and kept role-based) from one upload job.
+
+    Query params:
+    - format: "csv" (default, file download) or "json" (for on-page preview)
+    - limit: max emails in the JSON response (default 100, max 1000)
+    """
     if not get_job_tracker().get_job(job_id):
         return jsonify({"error": "Job not found"}), 404
     good_emails = get_tracker().get_good_emails(job_id=job_id)
+
+    if request.args.get('format', 'csv').lower() == 'json':
+        try:
+            limit = max(1, min(int(request.args.get('limit', 100)), 1000))
+        except (TypeError, ValueError):
+            limit = 100
+        return jsonify({
+            "job_id": job_id,
+            "total": len(good_emails),
+            "emails": good_emails[:limit],
+        }), 200
+
     return _good_emails_csv_response(good_emails, f'clean_emails_{secure_filename(job_id)}.csv')
 
 
