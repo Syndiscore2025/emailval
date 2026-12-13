@@ -14,6 +14,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from .utils import extract_domain
 from .domain_check import validate_domain
 from .catchall_check import check_catchall_domain
+from .smtp_reply import (
+    ACCEPTED,
+    BLOCKED,
+    MAILBOX_NOT_FOUND,
+    NO_ANSWER,
+    TEMPORARY,
+    UNKNOWN,
+    classify_sender_reply,
+    classify_smtp_reply,
+)
 from .runtime_state_backend import (
     get_runtime_state_table_name,
     postgres_transaction,
@@ -23,6 +33,18 @@ from .runtime_state_backend import (
 # Domain-level catch-all cache (domain -> catch-all result)
 # This prevents redundant catch-all checks for the same domain
 _CATCHALL_CACHE: Dict[str, Dict[str, Any]] = {}
+
+# outcome -> (mailbox_exists, smtp_status, confidence, note). Only a reply that
+# is about the mailbox itself can make an email invalid; everything else is
+# kept as "unverifiable".
+_OUTCOME_RESULTS = {
+    ACCEPTED: (True, "verified", "high", None),
+    MAILBOX_NOT_FOUND: (False, "invalid", "high", "Mailbox doesn't exist"),
+    BLOCKED: (True, "unverifiable", "low", "Mail server refused the check - assuming valid"),
+    TEMPORARY: (True, "unverifiable", "medium", "Temporary failure - assuming valid"),
+    UNKNOWN: (True, "unverifiable", "low", "Unrecognised reply - assuming valid"),
+    NO_ANSWER: (True, "unverifiable", "low", None),
+}
 
 
 def validate_smtp_single(
@@ -94,96 +116,52 @@ def validate_smtp_single(
         mx_host = mx_records[0].rstrip(".")
 
     smtp_response = ""
-    mailbox_exists = False
-    smtp_status = "unknown"  # unknown, verified, unverifiable, invalid
-    confidence = "low"  # low, medium, high
+    smtp_code: Optional[int] = None
+    stage = "connect"
+    outcome = None
 
     try:
         # Connect to SMTP server with timeout. Passing host here ensures the
         # timeout is applied to the TCP connect() call itself.
         with smtplib.SMTP(host=mx_host, timeout=timeout) as smtp:
+            stage = "helo"
             smtp_response = smtp.helo()[1].decode("utf-8", errors="ignore")
-            smtp.mail(sender)
 
-            # Send RCPT TO - this checks if mailbox exists
-            code, message = smtp.rcpt(email)
-            smtp_response += f" | RCPT: {code} {message.decode('utf-8', errors='ignore')}"
-
-            # Smart response code handling
-            if code in [250, 251]:
-                # Mailbox definitely exists
-                mailbox_exists = True
-                smtp_status = "verified"
-                confidence = "high"
-            elif code in [450, 451, 452]:
-                # Temporary failure - assume valid but unverified
-                mailbox_exists = True  # Don't reject on temporary errors
-                smtp_status = "unverifiable"
-                confidence = "medium"
-                errors.append(f"Temporary failure (code {code}) - assuming valid")
-            elif code == 550:
-                # Could be "mailbox doesn't exist" OR "domain blocks verification"
-                # Check if it's a major provider that blocks verification
-                major_providers = [
-                    "gmail.com",
-                    "yahoo.com",
-                    "hotmail.com",
-                    "outlook.com",
-                    "aol.com",
-                    "icloud.com",
-                    "live.com",
-                    "msn.com",
-                ]
-                if any(provider in domain.lower() for provider in major_providers):
-                    # Major provider blocking verification - assume valid
-                    mailbox_exists = True
-                    smtp_status = "unverifiable"
-                    confidence = "medium"
-                    errors.append(
-                        f"Provider blocks verification (code {code}) - assuming valid"
-                    )
-                else:
-                    # Smaller domain, likely invalid
-                    mailbox_exists = False
-                    smtp_status = "invalid"
-                    confidence = "high"
-                    errors.append(f"Mailbox doesn't exist (code {code})")
-            elif code in [421, 554]:
-                # Service unavailable or policy rejection - assume valid
-                mailbox_exists = True
-                smtp_status = "unverifiable"
-                confidence = "low"
-                errors.append(
-                    f"Service unavailable (code {code}) - assuming valid"
-                )
+            stage = "mail"
+            smtp_code, message = smtp.mail(sender)
+            if smtp_code not in (250, 251):
+                # The server refused us before any recipient was tested, so
+                # this says nothing about the mailbox.
+                smtp_response += f" | MAIL: {smtp_code} {message.decode('utf-8', errors='ignore')}"
+                outcome = classify_sender_reply(smtp_code)
             else:
-                # Unknown code - be conservative and assume valid
-                mailbox_exists = True
-                smtp_status = "unverifiable"
-                confidence = "low"
-                errors.append(f"Unknown SMTP code {code} - assuming valid")
+                # RCPT TO is the actual mailbox check.
+                stage = "rcpt"
+                smtp_code, message = smtp.rcpt(email)
+                reply_text = message.decode("utf-8", errors="ignore")
+                smtp_response += f" | RCPT: {smtp_code} {reply_text}"
+                outcome = classify_smtp_reply(smtp_code, reply_text)
 
-    except (
-        smtplib.SMTPServerDisconnected,
-        smtplib.SMTPResponseException,
-        socket.timeout,
-        socket.gaierror,
-        ConnectionRefusedError,
-        Exception,
-    ) as e:
+    except Exception as e:
         # Network/connection errors - assume valid (don't penalize for our
-        # connection issues).
-        mailbox_exists = True
-        smtp_status = "unverifiable"
-        confidence = "low"
-        errors.append(f"SMTP error: {str(e)[:100]} - assuming valid")
+        # connection issues). An error after the server already answered
+        # (for example while closing the connection) keeps that answer.
+        if outcome is None:
+            outcome = NO_ANSWER
+            errors.append(f"SMTP error during {stage}: {str(e)[:100]} - assuming valid")
+
+    mailbox_exists, smtp_status, confidence, note = _OUTCOME_RESULTS[outcome]
+    if note:
+        errors.append(f"{note} (code {smtp_code})")
 
     return {
         "email": email,
         "valid": mailbox_exists,
         "mailbox_exists": mailbox_exists,
-        "smtp_status": smtp_status,  # verified, unverifiable, invalid, unknown
+        "smtp_status": smtp_status,  # verified, unverifiable, invalid
         "confidence": confidence,  # high, medium, low
+        "reason": outcome,  # see modules.smtp_reply
+        "smtp_code": smtp_code,
         "smtp_response": smtp_response[:200],  # Limit response length
         "errors": errors,
         "skipped": False,

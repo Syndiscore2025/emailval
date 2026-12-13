@@ -14,6 +14,7 @@ import random
 import string
 from typing import Dict, Any, Optional
 from .utils import extract_domain
+from .smtp_reply import ACCEPTED, MAILBOX_NOT_FOUND, classify_smtp_reply
 
 
 def generate_random_email(domain: str) -> str:
@@ -72,23 +73,32 @@ def check_catchall_domain(
         try:
             with smtplib.SMTP(host=mx_host, timeout=timeout) as smtp:
                 smtp.helo()
-                smtp.mail(sender)
+                mail_code, _ = smtp.mail(sender)
+                if mail_code not in (250, 251):
+                    errors.append(f"Test {i+1} inconclusive: server refused the check (code {mail_code})")
+                    continue
                 code, message = smtp.rcpt(random_email)
-                
+
                 response = message.decode('utf-8', errors='ignore')
-                
+                outcome = classify_smtp_reply(code, response)
+
                 test_results.append({
                     "email": random_email,
                     "code": code,
-                    "response": response[:100]
+                    "response": response[:100],
+                    "outcome": outcome
                 })
-                
-                # If server accepts the random email, it's likely catch-all
-                if code in [250, 251]:
+
+                # Accepting a random address means catch-all. Only a "no such
+                # mailbox" reply proves it is not; a refusal to talk to us
+                # (blocklist, policy, rate limit) proves nothing.
+                if outcome == ACCEPTED:
                     accepts_count += 1
-                else:
+                elif outcome == MAILBOX_NOT_FOUND:
                     rejects_count += 1
-                    
+                else:
+                    errors.append(f"Test {i+1} inconclusive: {outcome} (code {code})")
+
         except (smtplib.SMTPServerDisconnected, smtplib.SMTPResponseException,
                 socket.timeout, socket.gaierror, ConnectionRefusedError, Exception) as e:
             errors.append(f"Test {i+1} failed: {str(e)[:100]}")
@@ -113,9 +123,9 @@ def check_catchall_domain(
         is_catchall = True
         confidence = "medium"
     else:
-        # All rejected - not catch-all
+        # Only "no such mailbox" replies - not catch-all
         is_catchall = False
-        confidence = "high"
+        confidence = "high" if rejects_count == num_tests else "medium"
     
     return {
         "is_catchall": is_catchall,

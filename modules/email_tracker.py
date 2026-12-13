@@ -269,7 +269,13 @@ class EmailTracker:
 
                     # Extract SMTP verification status
                     smtp_checks = checks.get('smtp', {})
-                    smtp_verified = smtp_checks.get('mailbox_exists', False) and not smtp_checks.get('skipped', True)
+                    # "Verified" means the mail server confirmed the mailbox, not
+                    # that we assumed it exists because the check got no answer.
+                    smtp_verified = (
+                        smtp_checks.get('mailbox_exists', False)
+                        and not smtp_checks.get('skipped', True)
+                        and smtp_checks.get('smtp_status', 'verified') == 'verified'
+                    )
 
                     # Extract catch-all status
                     catchall_checks = checks.get('catchall', {})

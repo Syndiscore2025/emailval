@@ -333,6 +333,21 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
         self.assertEqual(second['mx_records'], ['mx.flaky-example.com.'])
         domain_check._DOMAIN_CACHE.pop('flaky-example.com', None)
 
+    def test_domain_check_rejects_null_mx_domains(self):
+        from modules import domain_check
+
+        domain_check._DOMAIN_CACHE.pop('no-mail-example.com', None)
+        null_mx = MagicMock()
+        null_mx.exchange = '.'
+
+        with patch.object(domain_check._RESOLVER, 'resolve', return_value=[null_mx]) as resolve:
+            result = domain_check.validate_domain('user@no-mail-example.com')
+
+        self.assertFalse(result['valid'])
+        self.assertIn('does not accept email', result['errors'][0])
+        resolve.assert_called_once_with('no-mail-example.com', 'MX')
+        domain_check._DOMAIN_CACHE.pop('no-mail-example.com', None)
+
     def test_catchall_check_probes_crm_domain_map_without_valid_flag(self):
         from modules import smtp_check_async
 
@@ -347,6 +362,119 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
         probe.assert_called_once_with('crm-example.com', 'mx.crm-example.com', 3, None, num_tests=2)
         self.assertEqual(results['crm-example.com'], probe_result)
         smtp_check_async._CATCHALL_CACHE.pop('crm-example.com', None)
+
+    @staticmethod
+    def _fake_smtp(mail=(250, b'ok'), rcpt=(250, b'ok'), rcpt_error=None, quit_error=None):
+        class FakeSMTP:
+            def __init__(self, host=None, timeout=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                if quit_error and exc_info[0] is None:
+                    raise quit_error
+                return False
+
+            def helo(self):
+                return 250, b'mx.example.com'
+
+            def mail(self, sender):
+                return mail
+
+            def rcpt(self, email):
+                if rcpt_error:
+                    raise rcpt_error
+                return rcpt
+
+        return FakeSMTP
+
+    def test_smtp_reply_classifier_separates_missing_mailboxes_from_refusals(self):
+        from modules import smtp_reply as sr
+
+        cases = [
+            (250, '2.1.5 OK', sr.ACCEPTED),
+            (550, '5.1.1 The email account that you tried to reach does not exist', sr.MAILBOX_NOT_FOUND),
+            (550, '5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient not found', sr.MAILBOX_NOT_FOUND),
+            (550, '5.4.1 Recipient address rejected: Access denied', sr.MAILBOX_NOT_FOUND),
+            (550, 'Requested action not taken: mailbox unavailable', sr.MAILBOX_NOT_FOUND),
+            (550, '', sr.MAILBOX_NOT_FOUND),
+            (550, '5.7.1 Service unavailable, Client host [1.2.3.4] blocked using Spamhaus', sr.BLOCKED),
+            (550, 'relay not permitted', sr.BLOCKED),
+            (554, '5.7.1 Relay access denied', sr.BLOCKED),
+            (553, "sorry, that domain isn't in my list of allowed rcpthosts (#5.7.1)", sr.BLOCKED),
+            (451, '4.7.1 Greylisted, please try again later', sr.BLOCKED),
+            (450, '4.2.0 Mailbox busy', sr.TEMPORARY),
+            (552, '5.2.2 Mailbox full', sr.UNKNOWN),
+            (554, 'Transaction failed', sr.UNKNOWN),
+        ]
+        for code, message, expected in cases:
+            with self.subTest(code=code, message=message):
+                self.assertEqual(sr.classify_smtp_reply(code, message), expected)
+
+    def test_smtp_check_only_rejects_when_server_says_mailbox_is_missing(self):
+        import smtplib
+        from modules import smtp_check, smtp_check_async
+
+        domain_info = {'valid': True, 'mx_records': ['mx.example.com.']}
+        never_reached = AssertionError('RCPT must not be sent after MAIL FROM is refused')
+        cases = [
+            ('gone@gmail.com', dict(rcpt=(550, b'5.1.1 The email account does not exist')),
+             (False, 'invalid', 'mailbox_not_found')),
+            ('real@acme.com', dict(rcpt=(250, b'2.1.5 OK')), (True, 'verified', 'accepted')),
+            ('lead@acme.com', dict(rcpt=(550, b'5.7.1 Client host blocked using Spamhaus')),
+             (True, 'unverifiable', 'blocked')),
+            ('lead@acme.com', dict(mail=(550, b'5.7.1 Service unavailable'), rcpt_error=never_reached),
+             (True, 'unverifiable', 'blocked')),
+            ('lead@acme.com', dict(rcpt=(450, b'4.2.0 Mailbox busy')), (True, 'unverifiable', 'temporary')),
+            ('lead@acme.com', dict(rcpt_error=smtplib.SMTPServerDisconnected('Connection unexpectedly closed')),
+             (True, 'unverifiable', 'no_answer')),
+            ('gone@acme.com', dict(rcpt=(550, b'5.1.1 User unknown'),
+                                   quit_error=smtplib.SMTPResponseException(550, b'5.1.1 User unknown')),
+             (False, 'invalid', 'mailbox_not_found')),
+        ]
+        for email, replies, expected in cases:
+            with self.subTest(email=email, replies=replies):
+                with patch.object(smtp_check_async.smtplib, 'SMTP', self._fake_smtp(**replies)):
+                    result = smtp_check_async.validate_smtp_single(email, domain_info=domain_info)
+                self.assertEqual((result['valid'], result['smtp_status'], result['reason']), expected)
+
+        # The single-email path shares the same handling instead of failing closed.
+        refused = self._fake_smtp(rcpt=(550, b'5.7.1 Client host blocked using Spamhaus'))
+        with patch.object(smtp_check_async.smtplib, 'SMTP', refused), \
+                patch.object(smtp_check_async, 'validate_domain', return_value=domain_info):
+            single = smtp_check.validate_smtp('lead@acme.com')
+        self.assertEqual((single['valid'], single['smtp_status']), (True, 'unverifiable'))
+
+    def test_catchall_check_treats_refusals_as_inconclusive(self):
+        from modules import catchall_check
+
+        cases = [
+            ((250, b'2.1.5 OK'), (True, 'high')),
+            ((550, b'5.1.1 User unknown'), (False, 'high')),
+            ((550, b'5.7.1 Client host blocked using Spamhaus'), (False, 'low')),
+        ]
+        for rcpt, expected in cases:
+            with self.subTest(rcpt=rcpt):
+                with patch.object(catchall_check.smtplib, 'SMTP', self._fake_smtp(rcpt=rcpt)):
+                    result = catchall_check.check_catchall_domain('acme.com', 'mx.acme.com', sender='')
+                self.assertEqual((result['is_catchall'], result['confidence']), expected)
+
+    def test_tracker_marks_only_confirmed_mailboxes_as_smtp_verified(self):
+        tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
+
+        def result(email, smtp_status):
+            return {'email': email, 'valid': True, 'checks': {
+                'type': {'is_disposable': False, 'is_role_based': False},
+                'smtp': {'mailbox_exists': True, 'skipped': False, 'smtp_status': smtp_status},
+            }}
+
+        results = [result('confirmed@acme.com', 'verified'), result('assumed@acme.com', 'unverifiable')]
+        tracker.track_emails([r['email'] for r in results], results)
+
+        self.assertTrue(tracker.data['emails']['confirmed@acme.com']['smtp_verified'])
+        self.assertFalse(tracker.data['emails']['assumed@acme.com']['smtp_verified'])
 
     def test_background_precheck_preserves_order_and_counts(self):
         emails = [f'user{i}@example.com' for i in range(50)]

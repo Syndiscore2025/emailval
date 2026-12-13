@@ -421,6 +421,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                 result["checks"]["smtp"] = {
                     "valid": smtp_data.get("valid", False),
                     "mailbox_exists": smtp_data.get("mailbox_exists", False),
+                    "smtp_status": smtp_data.get("smtp_status", "unverifiable"),
                     "smtp_response": smtp_data.get("smtp_response", ""),
                     "errors": smtp_data.get("errors", []),
                     "skipped": smtp_data.get("skipped", False),
@@ -1370,11 +1371,14 @@ def validate_email_complete(email: str, include_smtp: bool = False) -> Dict[str,
         checks["smtp"] = {
             "valid": smtp_result["valid"],
             "mailbox_exists": smtp_result.get("mailbox_exists", False),
+            "smtp_status": smtp_result.get("smtp_status", "unverifiable"),
             "smtp_response": smtp_result.get("smtp_response", ""),
             "errors": smtp_result.get("errors", []),
             "skipped": smtp_result.get("skipped", False)
         }
-        all_errors.extend(smtp_result.get("errors", []))
+        # "Assuming valid" notes on unverified mailboxes are not validation errors.
+        if not smtp_result["valid"]:
+            all_errors.extend(smtp_result.get("errors", []))
 
         # Update overall validity based on SMTP
         if not smtp_result.get("skipped", False):

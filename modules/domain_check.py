@@ -87,8 +87,17 @@ def _lookup_domain(domain: str) -> Tuple[Dict[str, Any], bool]:
     # Check for MX records
     try:
         mx_answers = _RESOLVER.resolve(domain, 'MX')
-        has_mx = True
         mx_records = [str(rdata.exchange) for rdata in mx_answers]
+        if mx_records and all(record == "." for record in mx_records):
+            # RFC 7505 "null MX": the domain declares that it accepts no email.
+            return {
+                "valid": False,
+                "has_mx": False,
+                "has_a": False,
+                "mx_records": [],
+                "errors": [f"Domain {domain} does not accept email (null MX)"],
+            }, False
+        has_mx = True
     except dns.resolver.NXDOMAIN:
         errors.append(f"Domain {domain} does not exist")
     except dns.resolver.NoAnswer:
