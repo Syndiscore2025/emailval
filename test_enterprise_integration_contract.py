@@ -538,16 +538,24 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             'c@bad.com': {'valid': False, 'mx_records': []},
         }
 
-        with patch.object(smtp_check_async.socket, 'create_connection', side_effect=OSError('timed out')) as connect:
+        addresses = {'mx.one.com': '192.0.2.1', 'mx.two.com': '192.0.2.2'}
+
+        def resolve(host, port, *args):
+            # Several addresses per host: only the first may be tried.
+            return [(None, None, None, '', (addresses[host], port)), (None, None, None, '', ('192.0.2.99', port))]
+
+        with patch.object(smtp_check_async.socket, 'getaddrinfo', side_effect=resolve), \
+                patch.object(smtp_check_async.socket, 'create_connection', side_effect=OSError('timed out')) as connect:
             self.assertFalse(smtp_check_async.smtp_port_reachable(domain_map))
-        self.assertEqual({c.args[0] for c in connect.call_args_list}, {('mx.one.com', 25), ('mx.two.com', 25)})
+        self.assertEqual(sorted(c.args[0] for c in connect.call_args_list), [('192.0.2.1', 25), ('192.0.2.2', 25)])
 
         def only_two_open(address, timeout=None):
-            if address[0] == 'mx.two.com':
+            if address[0] == '192.0.2.2':
                 return MagicMock()
             raise OSError('timed out')
 
-        with patch.object(smtp_check_async.socket, 'create_connection', side_effect=only_two_open):
+        with patch.object(smtp_check_async.socket, 'getaddrinfo', side_effect=resolve), \
+                patch.object(smtp_check_async.socket, 'create_connection', side_effect=only_two_open):
             self.assertTrue(smtp_check_async.smtp_port_reachable(domain_map))
 
     @staticmethod
@@ -1126,6 +1134,50 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             ['jane@acme.com', 'valid', 'personal'],
             ['info@acme.com', 'role_based', 'role'],
         ])
+
+    def test_job_whose_worker_died_is_reported_as_failed_instead_of_running_forever(self):
+        os.environ['API_AUTH_ENABLED'] = 'false'
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        long_ago = '2020-01-01T00:00:00'
+
+        def make_job(started, updated_at=long_ago):
+            job_id = job_tracker.create_job(100)
+            job_tracker.update_progress(job_id, 20)
+            if started:
+                job_tracker.start_job(job_id)
+            if updated_at is None:
+                del job_tracker.jobs[job_id]['updated_at']
+            else:
+                job_tracker.jobs[job_id]['updated_at'] = updated_at
+            job_tracker._save_jobs()
+            return job_id
+
+        interrupted = make_job(started=True)
+        still_queued = make_job(started=False)
+        from_before_heartbeats = make_job(started=False, updated_at=None)
+        healthy = job_tracker.create_job(100)
+        job_tracker.start_job(healthy)
+        job_tracker.update_progress(healthy, 20)
+
+        with patch.object(app_module, 'get_job_tracker', return_value=job_tracker):
+            client = app_module.app.test_client()
+            statuses = {
+                name: client.get(f'/api/jobs/{job_id}').get_json()
+                for name, job_id in [('interrupted', interrupted), ('still_queued', still_queued),
+                                     ('from_before_heartbeats', from_before_heartbeats), ('healthy', healthy)]
+            }
+            stream = client.get(f'/api/jobs/{interrupted}/stream').get_data(as_text=True)
+
+        self.assertEqual({name: job['status'] for name, job in statuses.items()}, {
+            'interrupted': 'failed',
+            'still_queued': 'running',
+            'from_before_heartbeats': 'failed',
+            'healthy': 'running',
+        })
+        self.assertEqual(statuses['interrupted']['error'], app_module.JOB_STALLED_ERROR)
+        final = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith('data: ')][-1]
+        self.assertEqual((final['status'], final['job_status'], final['error']),
+                         ('done', 'failed', app_module.JOB_STALLED_ERROR))
 
     def test_upload_with_smtp_on_blocked_host_finishes_and_shows_clean_list(self):
         os.environ['API_AUTH_ENABLED'] = 'false'

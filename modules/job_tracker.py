@@ -124,6 +124,10 @@ class JobTracker:
             "personal_count": 0,
             "catchall_count": 0,
             "started_at": datetime.now().isoformat(),
+            # Heartbeat: refreshed on every progress update so a job whose
+            # worker died (server restart) can be told apart from a live one.
+            "updated_at": datetime.now().isoformat(),
+            "worker_started": False,
             "completed_at": None,
             "session_info": session_info or {},
             "webhook_url": None,
@@ -211,6 +215,7 @@ class JobTracker:
                         if job is None:
                             return
                         job["validated_count"] = validated_count
+                        job["updated_at"] = datetime.now().isoformat()
                         if valid_count is not None:
                             job["valid_count"] = valid_count
                         if invalid_count is not None:
@@ -234,6 +239,7 @@ class JobTracker:
 
                 if job_id in self.jobs:
                     self.jobs[job_id]["validated_count"] = validated_count
+                    self.jobs[job_id]["updated_at"] = datetime.now().isoformat()
                     if valid_count is not None:
                         self.jobs[job_id]["valid_count"] = valid_count
                     if invalid_count is not None:
@@ -284,6 +290,76 @@ class JobTracker:
                     if notice:
                         self.jobs[job_id]["notice"] = notice
                     self._save_jobs()
+
+    def _update_job(self, job_id: str, mutate) -> Optional[Dict[str, Any]]:
+        """Apply ``mutate(job)`` to a stored job; saves when it returns True.
+
+        Returns the (possibly updated) job, or None if it does not exist.
+        """
+        with self.lock:
+            if self._use_postgres():
+                self._ensure_postgres_table()
+                with postgres_transaction() as connection:
+                    with connection.cursor() as cursor:
+                        job = self._postgres_fetch_job(cursor, job_id, for_update=True)
+                        if job is None:
+                            return None
+                        if mutate(job):
+                            self._postgres_save_job(cursor, job_id, job)
+                        return job
+
+            with json_file_lock(self.data_file):
+                self._refresh_from_disk()
+                job = self.jobs.get(job_id)
+                if job is None:
+                    return None
+                if mutate(job):
+                    self._save_jobs()
+                return job
+
+    def start_job(self, job_id: str) -> None:
+        """Record that a worker has actually begun processing the job."""
+        def mutate(job: Dict[str, Any]) -> bool:
+            job["worker_started"] = True
+            job["updated_at"] = datetime.now().isoformat()
+            if job.get("status") == "pending":
+                job["status"] = "running"
+            return True
+
+        self._update_job(job_id, mutate)
+
+    @staticmethod
+    def is_stalled(job: Dict[str, Any], max_idle_seconds: float) -> bool:
+        """True if a running job's worker has stopped reporting progress.
+
+        Jobs still waiting in the queue are never stalled. Jobs without a
+        heartbeat were created before heartbeats existed, so the process that
+        ran them is gone.
+        """
+        if job.get("status") != "running":
+            return False
+        if "updated_at" not in job:
+            return True
+        if not job.get("worker_started"):
+            return False
+        try:
+            idle = (datetime.now() - datetime.fromisoformat(job["updated_at"])).total_seconds()
+        except (TypeError, ValueError):
+            return False
+        return idle > max_idle_seconds
+
+    def fail_if_stalled(self, job_id: str, max_idle_seconds: float, error: str) -> Optional[Dict[str, Any]]:
+        """Mark the job failed if its worker died mid-run. Returns the job."""
+        def mutate(job: Dict[str, Any]) -> bool:
+            if not self.is_stalled(job, max_idle_seconds):
+                return False
+            job["status"] = "failed"
+            job["success"] = False
+            job["completed_at"] = datetime.now().isoformat()
+            job["error"] = error
+            return True
+
+        return self._update_job(job_id, mutate)
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         """Get job status"""

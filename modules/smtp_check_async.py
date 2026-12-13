@@ -238,10 +238,14 @@ def smtp_port_reachable(
         return True
 
     def _can_connect(host: str) -> bool:
+        # One attempt against one IPv4 address, so the whole probe is bounded
+        # by ``timeout``. Connecting by hostname would retry every address the
+        # host publishes, each with its own timeout.
         try:
-            with socket.create_connection((host, 25), timeout=timeout):
+            address = socket.getaddrinfo(host, 25, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+            with socket.create_connection(address, timeout=timeout):
                 return True
-        except OSError:
+        except (OSError, IndexError):
             return False
 
     with ThreadPoolExecutor(max_workers=len(hosts)) as executor:

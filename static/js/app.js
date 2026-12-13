@@ -368,6 +368,11 @@ async function uploadFiles() {
 
                 if (progress.status === 'done') {
                     eventSource.close();
+                    if (progress.job_status === 'failed') {
+                        hideProgress();
+                        showError('Validation did not finish: ' + (progress.error || 'unknown error'));
+                        return;
+                    }
                     showProgress(100, 'Complete!');
                     console.log('[SSE] Validation complete with final stats:', progress);
 
@@ -514,7 +519,15 @@ function startJobStatusPolling(jobId, initialData) {
             const disposableCount = progress.disposable_count || 0;
             const timeRemaining = progress.time_remaining_seconds || 0;
 
-            if (progress.status === 'completed' || progress.status === 'failed') {
+            if (progress.status === 'failed') {
+                clearInterval(jobStatusPollTimerId);
+                jobStatusPollTimerId = null;
+                hideProgress();
+                showError('Validation did not finish: ' + (progress.error || 'unknown error'));
+                return;
+            }
+
+            if (progress.status === 'completed') {
                 const stats = {
                     valid: validCount,
                     invalid: invalidCount,

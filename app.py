@@ -39,7 +39,7 @@ from modules.smtp_check_async import (
 from modules.file_parser import parse_file
 from modules.utils import normalize_email, create_validation_result, calculate_deliverability_score, get_deliverability_rating
 from modules.email_tracker import get_tracker, classify_email_status
-from modules.job_tracker import get_job_tracker
+from modules.job_tracker import get_job_tracker, JobTracker
 from modules.api_auth import require_api_key, get_key_manager, resolve_request_key
 from modules.crm_adapter import (
     parse_crm_request,
@@ -107,6 +107,12 @@ SMTP_UNREACHABLE_NOTICE = (
     "mail servers (outbound port 25 is blocked by the hosting provider). Results are "
     "based on syntax, domain and email-type checks."
 )
+# A running job that reports no progress for this long has lost its worker.
+JOB_STALL_SECONDS = max(30, int(os.getenv("JOB_STALL_SECONDS", "180")))
+JOB_STALLED_ERROR = (
+    "Validation was interrupted before it finished (the server restarted). "
+    "Nothing from this run was saved. Please upload the file again."
+)
 
 DEFAULT_SECRET_KEY = 'dev-secret-key-change-in-production'
 REQUEST_ID_HEADER = 'X-Request-ID'
@@ -167,6 +173,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
     to those checks.
     """
     job_tracker = get_job_tracker()
+    job_tracker.start_job(job_id)
     validation_results = []
 
     # Honor global SMTP feature flag: if disabled, force pre-check-only mode.
@@ -2054,12 +2061,20 @@ def ready():
     return jsonify(payload), 200 if payload.get('ready') else 503
 
 
+def _get_job_checked(job_tracker, job_id):
+    """Fetch a job, failing it first if its worker died (e.g. server restart)."""
+    job = job_tracker.get_job(job_id)
+    if job and JobTracker.is_stalled(job, JOB_STALL_SECONDS):
+        job = job_tracker.fail_if_stalled(job_id, JOB_STALL_SECONDS, JOB_STALLED_ERROR) or job
+    return job
+
+
 @app.route('/api/jobs/<job_id>', methods=['GET'])
 @require_api_key
 def get_job_status(job_id):
     """Get validation job status and progress"""
     job_tracker = get_job_tracker()
-    job = job_tracker.get_job(job_id)
+    job = _get_job_checked(job_tracker, job_id)
 
     if not job:
         return jsonify({"error": "Job not found"}), 404
@@ -2133,7 +2148,7 @@ def stream_job_progress(job_id):
     def generate():
         """Generate SSE events"""
         while True:
-            job = job_tracker.get_job(job_id)
+            job = _get_job_checked(job_tracker, job_id)
             if not job:
                 yield f"data: {json.dumps({'error': 'Job not found'})}\n\n"
                 break
@@ -2151,6 +2166,8 @@ def stream_job_progress(job_id):
                 "personal_count": job.get("personal_count", 0),
                 "catchall_count": job.get("catchall_count", 0),
                 "notice": job.get("notice"),
+                "job_status": job["status"],
+                "error": job.get("error"),
                 "progress_percent": job_tracker.get_progress_percent(job_id),
                 "time_remaining_seconds": job_tracker.estimate_time_remaining(job_id)
             }
