@@ -27,7 +27,7 @@ from modules.webhook_log_manager import WebhookLogManager
 
 
 class DummyTracker:
-    def track_emails(self, emails, results, meta):
+    def track_emails(self, emails, results, meta, source_rows=None):
         return None
 
 
@@ -481,7 +481,7 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
         captured = {}
 
         class CapturingTracker:
-            def track_emails(self, tracked_emails, results, meta):
+            def track_emails(self, tracked_emails, results, meta, source_rows=None):
                 captured['results'] = results
 
         def fake_validate(email, include_smtp=False):
@@ -1133,6 +1133,42 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             ['Email', 'Status', 'Type'],
             ['jane@acme.com', 'valid', 'personal'],
             ['info@acme.com', 'role_based', 'role'],
+        ])
+
+    def test_job_export_keeps_all_columns_from_uploaded_file(self):
+        os.environ['API_AUTH_ENABLED'] = 'false'
+        tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        leads = (b'Merchant Name,Business Name,Email,Annual Revenue\n'
+                 b'Jane Doe,Acme LLC,Jane@Acme.com,"$1,200,000"\n'
+                 b'Front Desk,Acme LLC,info@acme.com,500000\n'
+                 b'Gone,Gone Inc,bad@gone-example.com,10\n')
+
+        def fake_validate(email, include_smtp=False):
+            role = email.startswith('info@')
+            return {'email': email, 'valid': email != 'bad@gone-example.com', 'checks': {
+                'type': {'is_disposable': False, 'is_role_based': role,
+                         'email_type': 'role' if role else 'personal'}}}
+
+        with patch.object(app_module, 'get_tracker', return_value=tracker), \
+                patch.object(app_module, 'get_job_tracker', return_value=job_tracker), \
+                patch.object(app_module, 'validate_email_complete', side_effect=fake_validate), \
+                patch.object(app_module, 'dispatch_validation_job', side_effect=lambda func, **kwargs: func()):
+            client = app_module.app.test_client()
+            upload = client.post(
+                '/upload',
+                data={'files[]': (io.BytesIO(leads), 'leads.csv'), 'validate': 'true', 'include_smtp': 'false'},
+                content_type='multipart/form-data',
+            )
+            job_id = upload.get_json()['job_id']
+            response = client.get(f'/api/jobs/{job_id}/export')
+
+        self.assertEqual(response.status_code, 200)
+        rows = list(csv.reader(io.StringIO(response.get_data(as_text=True))))
+        self.assertEqual(rows, [
+            ['Email', 'Status', 'Type', 'Merchant Name', 'Business Name', 'Annual Revenue'],
+            ['jane@acme.com', 'valid', 'personal', 'Jane Doe', 'Acme LLC', '$1,200,000'],
+            ['info@acme.com', 'role_based', 'role', 'Front Desk', 'Acme LLC', '500000'],
         ])
 
     def test_job_whose_worker_died_is_reported_as_failed_instead_of_running_forever(self):

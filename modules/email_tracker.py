@@ -240,7 +240,8 @@ class EmailTracker:
             }
 
     def track_emails(self, emails: List[str], validation_results: List[Dict] = None,
-                    session_info: Dict = None) -> Dict[str, Any]:
+                    session_info: Dict = None,
+                    source_rows: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
         Track emails in the database
 
@@ -248,6 +249,7 @@ class EmailTracker:
             emails: List of email addresses to track
             validation_results: Optional validation results for each email
             session_info: Optional session metadata (filename, upload_time, etc.)
+            source_rows: Optional email -> original file columns (company, revenue, ...)
 
         Returns:
             Tracking statistics
@@ -296,16 +298,20 @@ class EmailTracker:
                     validation_lookup[email_key] = flattened_result
 
             job_id = (session_info or {}).get("job_id")
+            source_rows = {k.lower().strip(): v for k, v in (source_rows or {}).items()}
 
             for email in emails:
                 email_lower = email.lower().strip()
                 validation_data = validation_lookup.get(email_lower, {})
+                source_row = source_rows.get(email_lower)
 
                 if email_lower in self.data["emails"]:
                     # Update existing email
                     record = self.data["emails"][email_lower]
                     record["last_seen"] = timestamp
                     record["send_count"] += 1
+                    if source_row:
+                        record["source_row"] = source_row
 
                     # Update validation data if provided
                     if validation_data:
@@ -334,6 +340,8 @@ class EmailTracker:
                         "send_count": 1,
                         "validation_count": 1 if validation_data else 0,
                     }
+                    if source_row:
+                        email_record["source_row"] = source_row
 
                     # Add validation fields if available
                     if validation_data:
@@ -479,7 +487,12 @@ class EmailTracker:
                     continue
                 status, _ = classify_email_status(record, email)
                 if status in ("valid", "role_based"):
-                    good.append({"email": email, "status": status, "type": record.get("type", "unknown")})
+                    good.append({
+                        "email": email,
+                        "status": status,
+                        "type": record.get("type", "unknown"),
+                        "source_row": record.get("source_row") or {},
+                    })
             return good
 
 

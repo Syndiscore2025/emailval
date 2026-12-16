@@ -165,12 +165,16 @@ def _result_bucket(result: Dict[str, Any]) -> str:
     return "clean"
 
 
-def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_smtp: bool = True):
+def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_smtp: bool = True,
+                                   source_rows: Optional[Dict[str, Dict[str, Any]]] = None):
     """Run validation in background thread with real-time progress.
 
     When SMTP is disabled or include_smtp is False, only fast pre-checks
     (syntax/domain/type) are run and the progress bar maps directly 0–100%
     to those checks.
+
+    source_rows maps each email to the other columns of its uploaded file row,
+    so the clean-list export can include them.
     """
     job_tracker = get_job_tracker()
     job_tracker.start_job(job_id)
@@ -341,7 +345,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
                 "include_smtp": effective_include_smtp,
                 "duration_ms": duration_ms,
             }
-            tracker.track_emails(emails_to_validate, validation_results, session_info)
+            tracker.track_emails(emails_to_validate, validation_results, session_info, source_rows=source_rows)
 
             job_tracker.complete_job(job_id, success=True, notice=job_notice)
             logger.info("Pre-check-only validation complete", extra={
@@ -495,7 +499,7 @@ def run_smtp_validation_background(job_id, emails_to_validate, tracker, include_
             "include_smtp": effective_include_smtp,
             "duration_ms": duration_ms,
         }
-        tracker.track_emails(emails_to_validate, validation_results, session_info)
+        tracker.track_emails(emails_to_validate, validation_results, session_info, source_rows=source_rows)
 
         # Mark job as complete
         job_tracker.complete_job(job_id, success=True)
@@ -2086,17 +2090,32 @@ def get_job_status(job_id):
     return jsonify(job), 200
 
 
-def _good_emails_csv_response(good_emails: List[Dict[str, Any]], filename: str):
-    """Build a CSV download of good emails (valid and kept role-based)."""
+def _good_emails_csv_response(good_emails: List[Dict[str, Any]], filename: str,
+                              source_columns: Optional[List[str]] = None):
+    """Build a CSV download of good emails (valid and kept role-based).
+
+    Columns from the original uploaded file (company, revenue, ...) follow
+    Email, Status and Type, in the order given by source_columns.
+    """
     import io
     import csv
     from flask import make_response
 
+    columns = list(source_columns or [])
+    seen = set(columns)
+    for item in good_emails:
+        for column in item.get('source_row') or {}:
+            if column not in seen:
+                seen.add(column)
+                columns.append(column)
+
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(['Email', 'Status', 'Type'])
+    writer.writerow(['Email', 'Status', 'Type'] + columns)
     for item in good_emails:
-        writer.writerow([item['email'], item['status'], item['type']])
+        source_row = item.get('source_row') or {}
+        writer.writerow([item['email'], item['status'], item['type']]
+                        + [source_row.get(column, '') for column in columns])
 
     response = make_response(output.getvalue())
     response.headers['Content-Type'] = 'text/csv; charset=utf-8'
@@ -2114,7 +2133,8 @@ def export_job_good_emails(job_id):
     - format: "csv" (default, file download) or "json" (for on-page preview)
     - limit: max emails in the JSON response (default 100, max 1000)
     """
-    if not get_job_tracker().get_job(job_id):
+    job = get_job_tracker().get_job(job_id)
+    if not job:
         return jsonify({"error": "Job not found"}), 404
     good_emails = get_tracker().get_good_emails(job_id=job_id)
 
@@ -2126,10 +2146,15 @@ def export_job_good_emails(job_id):
         return jsonify({
             "job_id": job_id,
             "total": len(good_emails),
-            "emails": good_emails[:limit],
+            "emails": [
+                {"email": item["email"], "status": item["status"], "type": item["type"]}
+                for item in good_emails[:limit]
+            ],
         }), 200
 
-    return _good_emails_csv_response(good_emails, f'clean_emails_{secure_filename(job_id)}.csv')
+    source_columns = (job.get("session_info") or {}).get("source_columns")
+    return _good_emails_csv_response(
+        good_emails, f'clean_emails_{secure_filename(job_id)}.csv', source_columns)
 
 
 @app.route('/api/jobs/<job_id>/stream', methods=['GET'])
@@ -2403,6 +2428,9 @@ def upload_file():
         all_emails = []
         file_results = []
         all_errors = []
+        # Other columns of each email's original row, for the clean-list export
+        source_columns: List[str] = []
+        source_rows: Dict[str, Dict[str, Any]] = {}
 
         for idx, file in enumerate(files):
             if file.filename == '':
@@ -2448,6 +2476,12 @@ def upload_file():
                 if emails_data and isinstance(emails_data[0], dict):
                     # New format: extract email strings
                     all_emails.extend([e["email"] for e in emails_data])
+                    for column in parse_result.get("columns", []):
+                        if column not in source_columns:
+                            source_columns.append(column)
+                    for e in emails_data:
+                        if e.get("row"):
+                            source_rows.setdefault(e["email"].lower().strip(), e["row"])
                 else:
                     # Old format: emails are already strings
                     all_emails.extend(emails_data)
@@ -2469,6 +2503,7 @@ def upload_file():
         # Separate new vs duplicate emails
         new_emails = duplicate_check["new_emails"]
         duplicate_emails = duplicate_check["duplicate_emails"]
+        new_source_rows = {e: source_rows[e] for e in new_emails if e in source_rows}
 
         response = {
             "files_processed": len(file_results),
@@ -2507,6 +2542,7 @@ def upload_file():
                     "filenames": [f["filename"] for f in file_results],
                     "include_smtp": include_smtp,
                     "session_type": "bulk",
+                    "source_columns": source_columns,
                 },
             )
             response["job_id"] = job_id
@@ -2530,6 +2566,7 @@ def upload_file():
                         emails_to_validate,
                         tracker,
                         include_smtp=include_smtp,
+                        source_rows=new_source_rows,
                     )
                 except Exception as e:
                     print(f"[UPLOAD] CRITICAL ERROR in background thread: {e}")
@@ -2567,7 +2604,7 @@ def upload_file():
                     "validation_skipped": True,
                     "session_type": "bulk",
                 }
-                tracking_stats = tracker.track_emails(new_emails, None, session_info)
+                tracking_stats = tracker.track_emails(new_emails, None, session_info, source_rows=new_source_rows)
                 response["tracking_stats"] = tracking_stats
 
         return jsonify(response), 200

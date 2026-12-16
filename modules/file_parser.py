@@ -344,6 +344,42 @@ def reconstruct_row_with_metadata(row: List[Any], column_mapping: Dict[str, Dict
     return result
 
 
+def _cell_to_str(cell: Any) -> str:
+    """Render a spreadsheet cell as plain text."""
+    if cell is None:
+        return ""
+    if isinstance(cell, float) and cell.is_integer():
+        return str(int(cell))
+    return str(cell).strip()
+
+
+def _column_names(header_row: List[Any]) -> List[str]:
+    """Return unique column names for a header row (trailing blank headers dropped)."""
+    header = [_cell_to_str(cell) for cell in header_row]
+    while header and not header[-1]:
+        header.pop()
+    names: List[str] = []
+    seen = set()
+    for idx, cell in enumerate(header):
+        base = cell or f"Column {idx + 1}"
+        name, suffix = base, 2
+        while name in seen:
+            name = f"{base} ({suffix})"
+            suffix += 1
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _row_to_dict(names: List[str], row: List[Any], skip_index: int = None) -> Dict[str, str]:
+    """Map a data row onto column names, optionally leaving out one column."""
+    return {
+        name: _cell_to_str(row[idx]) if idx < len(row) else ""
+        for idx, name in enumerate(names)
+        if idx != skip_index
+    }
+
+
 def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, Any]:
     """
     Parse CSV file and extract email addresses with enhanced metadata
@@ -358,6 +394,7 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
     email_results = []
     errors = []
     extraction_methods = {"column_mapping": 0, "full_scan": 0, "at_symbol_scan": 0}
+    columns: List[str] = []
 
     try:
         # Convert bytes to string if needed
@@ -414,6 +451,8 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
         # Method 1: stream through rows using column mapping
         if column_mapping and 'email' in column_mapping:
             email_idx = column_mapping['email']['index']
+            names = _column_names(first_row)
+            columns = [name for idx, name in enumerate(names) if idx != email_idx]
             for row_num, row in enumerate(_data_reader(), start=start_row + 1):
                 total_rows += 1
                 processed_rows += 1
@@ -432,7 +471,8 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
                                     "extraction_method": "column_mapping"
                                 },
                                 "confidence": column_mapping['email']['confidence'],
-                                "metadata": row_data.get('metadata', {})
+                                "metadata": row_data.get('metadata', {}),
+                                "row": _row_to_dict(names, row, email_idx)
                             })
                             extraction_methods["column_mapping"] += 1
                     elif '@' in cell_str:
@@ -447,7 +487,8 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
                                     "extraction_method": "column_mapping"
                                 },
                                 "confidence": 80,
-                                "metadata": {"row_number": row_num, "source_file": filename}
+                                "metadata": {"row_number": row_num, "source_file": filename},
+                                "row": _row_to_dict(names, row, email_idx)
                             })
                             extraction_methods["column_mapping"] += 1
 
@@ -455,6 +496,8 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
         if not email_results:
             total_rows = start_row
             processed_rows = 0
+            names = _column_names(first_row) if start_row > 0 else []
+            columns = names
             for row_num, row in enumerate(_data_reader(), start=start_row + 1):
                 total_rows += 1
                 processed_rows += 1
@@ -471,7 +514,8 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
                                 "extraction_method": "full_scan"
                             },
                             "confidence": 70,
-                            "metadata": {"row_number": row_num, "source_file": filename}
+                            "metadata": {"row_number": row_num, "source_file": filename},
+                            "row": _row_to_dict(names, row)
                         })
                         extraction_methods["full_scan"] += 1
                     elif '@' in cell_str:
@@ -486,12 +530,14 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
                                     "extraction_method": "full_scan"
                                 },
                                 "confidence": 65,
-                                "metadata": {"row_number": row_num, "source_file": filename}
+                                "metadata": {"row_number": row_num, "source_file": filename},
+                                "row": _row_to_dict(names, row)
                             })
                             extraction_methods["full_scan"] += 1
 
         # Method 3: @ symbol scan — last-resort pass (materialises only when Methods 1&2 failed)
         if not email_results:
+            columns = []
             at_rows = list(_data_reader())
             total_rows = start_row + len(at_rows)
             processed_rows = len(at_rows)
@@ -524,6 +570,7 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
     except Exception as e:
         errors.append(f"CSV parsing error: {str(e)}")
         unique_results = []
+        columns = []
         total_rows = 0
         processed_rows = 0
         emails_extracted = 0
@@ -533,6 +580,7 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
 
     return {
         "emails": unique_results,
+        "columns": columns,
         "summary": {
             "file_info": {
                 "filename": filename,
@@ -573,6 +621,7 @@ def parse_excel(file_content: bytes, filename: str = "") -> Dict[str, Any]:
     errors = []
     extraction_methods = {"column_mapping": 0, "full_scan": 0, "at_symbol_scan": 0}
     total_rows = 0
+    columns: List[str] = []
 
     if not OPENPYXL_AVAILABLE and not XLRD_AVAILABLE:
         errors.append("Excel parsing libraries not available. Install openpyxl or xlrd.")
@@ -601,6 +650,7 @@ def parse_excel(file_content: bytes, filename: str = "") -> Dict[str, Any]:
                 result = _extract_emails_from_rows(rows_data, filename)
                 email_results = result["emails"]
                 extraction_methods = result["extraction_methods"]
+                columns = result["columns"]
                 workbook.close()
 
             except Exception as e:
@@ -609,6 +659,7 @@ def parse_excel(file_content: bytes, filename: str = "") -> Dict[str, Any]:
                     result = _parse_with_xlrd(file_content, filename)
                     email_results = result["emails"]
                     extraction_methods = result["extraction_methods"]
+                    columns = result["columns"]
                     total_rows = result.get("total_rows", 0)
                 else:
                     raise e
@@ -618,6 +669,7 @@ def parse_excel(file_content: bytes, filename: str = "") -> Dict[str, Any]:
             result = _parse_with_xlrd(file_content, filename)
             email_results = result["emails"]
             extraction_methods = result["extraction_methods"]
+            columns = result["columns"]
             total_rows = result.get("total_rows", 0)
 
         # Deduplicate emails
@@ -646,6 +698,7 @@ def parse_excel(file_content: bytes, filename: str = "") -> Dict[str, Any]:
     except Exception as e:
         errors.append(f"Excel parsing error: {str(e)}")
         unique_results = []
+        columns = []
         processed_rows = 0
         emails_extracted = 0
         avg_confidence = 0
@@ -654,6 +707,7 @@ def parse_excel(file_content: bytes, filename: str = "") -> Dict[str, Any]:
 
     return {
         "emails": unique_results,
+        "columns": columns,
         "summary": {
             "file_info": {
                 "filename": filename,
@@ -720,6 +774,7 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
     if not rows:
         return {
             "emails": [],
+            "columns": [],
             "extraction_methods": extraction_methods
         }
 
@@ -728,10 +783,13 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
 
     # Standardize column headers
     column_mapping = standardize_column_headers(rows[0])
+    names = _column_names(list(rows[0]))
+    columns: List[str] = []
 
     # Method 1: Extract using column mapping
     if column_mapping and 'email' in column_mapping:
         email_idx = column_mapping['email']['index']
+        columns = [name for idx, name in enumerate(names) if idx != email_idx]
         for row_num, row in enumerate(rows[1:], start=2):  # Start at 2 (1 is header)
             if email_idx < len(row) and row[email_idx]:
                 cell_str = str(row[email_idx]).strip()
@@ -749,7 +807,8 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
                                 "extraction_method": "column_mapping"
                             },
                             "confidence": column_mapping['email']['confidence'],
-                            "metadata": row_data.get('metadata', {})
+                            "metadata": row_data.get('metadata', {}),
+                            "row": _row_to_dict(names, list(row), email_idx)
                         })
                         extraction_methods["column_mapping"] += 1
                 elif '@' in cell_str:
@@ -764,12 +823,14 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
                                 "extraction_method": "column_mapping"
                             },
                             "confidence": 80,
-                            "metadata": {"row_number": row_num, "source_file": filename}
+                            "metadata": {"row_number": row_num, "source_file": filename},
+                            "row": _row_to_dict(names, list(row), email_idx)
                         })
                         extraction_methods["column_mapping"] += 1
 
     # Method 2: Full scan if no emails found
     if not email_results:
+        columns = names
         for row_num, row in enumerate(rows[1:], start=2):
             for col_idx, cell in enumerate(row):
                 if cell:
@@ -785,7 +846,8 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
                                 "extraction_method": "full_scan"
                             },
                             "confidence": 70,
-                            "metadata": {"row_number": row_num, "source_file": filename}
+                            "metadata": {"row_number": row_num, "source_file": filename},
+                            "row": _row_to_dict(names, list(row))
                         })
                         extraction_methods["full_scan"] += 1
                     elif '@' in cell_str:
@@ -800,12 +862,14 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
                                     "extraction_method": "full_scan"
                                 },
                                 "confidence": 65,
-                                "metadata": {"row_number": row_num, "source_file": filename}
+                                "metadata": {"row_number": row_num, "source_file": filename},
+                                "row": _row_to_dict(names, list(row))
                             })
                             extraction_methods["full_scan"] += 1
 
     # Method 3: @ symbol scan as final fallback
     if not email_results:
+        columns = []
         at_symbol_result = extract_emails_with_at_symbol(rows[1:], "excel")
         for email_data in at_symbol_result["emails"]:
             email_data["source"]["file"] = filename
@@ -814,6 +878,7 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
 
     return {
         "emails": email_results,
+        "columns": columns,
         "extraction_methods": extraction_methods
     }
 
@@ -858,12 +923,14 @@ def parse_ods(file_content: bytes, filename: str = "") -> Dict[str, Any]:
     extraction_methods = {"column_mapping": 0, "full_scan": 0, "at_symbol_scan": 0}
     total_rows = 0
     unique_results: List[Dict[str, Any]] = []
+    columns: List[str] = []
 
     try:
         rows = _read_ods_rows(file_content)
         total_rows = len(rows)
         result = _extract_emails_from_rows(rows, filename)
         extraction_methods = result["extraction_methods"]
+        columns = result["columns"]
 
         seen_emails = set()
         for item in result["emails"]:
@@ -880,6 +947,7 @@ def parse_ods(file_content: bytes, filename: str = "") -> Dict[str, Any]:
 
     return {
         "emails": unique_results,
+        "columns": columns,
         "summary": {
             "file_info": {
                 "filename": filename,

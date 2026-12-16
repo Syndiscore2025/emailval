@@ -161,6 +161,8 @@ def test_ods_parsing():
     assert result['emails'][0]['source']['extraction_method'] == 'column_mapping'
     assert result['summary']['file_info']['file_type'] == 'ods'
     assert result['summary']['file_info']['total_rows'] == 3
+    assert result['columns'] == ['Name', 'Column 2', 'Column 3']
+    assert result['emails'][0]['row'] == {'Name': 'Jane', 'Column 2': '', 'Column 3': ''}
 
 
 if __name__ == "__main__":
