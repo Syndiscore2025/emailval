@@ -371,13 +371,69 @@ def _column_names(header_row: List[Any]) -> List[str]:
     return names
 
 
-def _row_to_dict(names: List[str], row: List[Any], skip_index: int = None) -> Dict[str, str]:
-    """Map a data row onto column names, optionally leaving out one column."""
+def _row_to_dict(names: List[str], row: List[Any]) -> Dict[str, str]:
+    """Map a data row onto column names."""
     return {
         name: _cell_to_str(row[idx]) if idx < len(row) else ""
         for idx, name in enumerate(names)
-        if idx != skip_index
     }
+
+
+_EMAIL_SEPARATORS = re.compile(r'[;,|\s]+')
+_EMAIL_HEADER = re.compile(r'e[-_ ]?mail')
+
+
+def _emails_in_cell(text: str) -> List[str]:
+    """Return every email in a cell, e.g. 'a@x.com; b@x.com' or 'a@x.com, b@x.com'."""
+    if '@' not in text:
+        return []
+    # Trim wrappers such as "Jane <jane@x.com>" or a trailing full stop.
+    parts = (part.strip('<>()[]"\'.:') for part in _EMAIL_SEPARATORS.split(text))
+    emails = [normalize_email(part) for part in parts if is_email_like(part)]
+    return emails or extract_emails_by_at_symbol(text)
+
+
+def _email_column_indexes(names: List[str], primary_idx: int) -> List[int]:
+    """Return the main email column first, then any other column whose header mentions email."""
+    others = [idx for idx, name in enumerate(names)
+              if idx != primary_idx and _EMAIL_HEADER.search(name.lower())]
+    return [primary_idx] + others
+
+
+def _lead_row_entries(row: List[Any], row_num: int, names: List[str], email_idxs: List[int],
+                      column_mapping: Dict[str, Dict[str, Any]], filename: str):
+    """Build one result per email found in a lead row (all email columns, several per cell).
+
+    Every result shares the lead's other columns as "row". Returns (entries, kept) where
+    kept holds extra email-type columns whose non-email value (e.g. "Email Opt Out") was kept.
+    """
+    found = []
+    row_data: Dict[str, str] = {}
+    kept = set()
+    for idx, name in enumerate(names):
+        value = _cell_to_str(row[idx]) if idx < len(row) else ""
+        if idx in email_idxs:
+            emails = _emails_in_cell(value)
+            found.extend((email, idx, len(emails) == 1) for email in emails)
+            if emails or not value or idx == email_idxs[0]:
+                continue
+            kept.add(idx)
+        row_data[name] = value
+
+    metadata = reconstruct_row_with_metadata(row, column_mapping, row_num, filename)["metadata"]
+    entries = [{
+        "email": email,
+        "source": {
+            "file": filename,
+            "row": row_num,
+            "column": names[idx],
+            "extraction_method": "column_mapping"
+        },
+        "confidence": column_mapping['email']['confidence'] if idx == email_idxs[0] and alone else 80,
+        "metadata": metadata,
+        "row": row_data
+    } for email, idx, alone in found]
+    return entries, kept
 
 
 def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, Any]:
@@ -450,47 +506,17 @@ def parse_csv(file_content: Union[str, bytes], filename: str = "") -> Dict[str, 
 
         # Method 1: stream through rows using column mapping
         if column_mapping and 'email' in column_mapping:
-            email_idx = column_mapping['email']['index']
             names = _column_names(first_row)
-            columns = [name for idx, name in enumerate(names) if idx != email_idx]
+            email_idxs = _email_column_indexes(names, column_mapping['email']['index'])
+            kept_idxs = set()
             for row_num, row in enumerate(_data_reader(), start=start_row + 1):
                 total_rows += 1
                 processed_rows += 1
-                if email_idx < len(row) and row[email_idx]:
-                    cell_str = str(row[email_idx]).strip()
-                    if is_email_like(cell_str) and ' ' not in cell_str:
-                        email_lower = normalize_email(cell_str)
-                        row_data = reconstruct_row_with_metadata(row, column_mapping, row_num, filename)
-                        if 'email' in row_data:
-                            email_results.append({
-                                "email": email_lower,
-                                "source": {
-                                    "file": filename,
-                                    "row": row_num,
-                                    "column": column_mapping['email']['source'],
-                                    "extraction_method": "column_mapping"
-                                },
-                                "confidence": column_mapping['email']['confidence'],
-                                "metadata": row_data.get('metadata', {}),
-                                "row": _row_to_dict(names, row, email_idx)
-                            })
-                            extraction_methods["column_mapping"] += 1
-                    elif '@' in cell_str:
-                        extracted = extract_emails_by_at_symbol(cell_str)
-                        for email in extracted:
-                            email_results.append({
-                                "email": email,
-                                "source": {
-                                    "file": filename,
-                                    "row": row_num,
-                                    "column": column_mapping['email']['source'],
-                                    "extraction_method": "column_mapping"
-                                },
-                                "confidence": 80,
-                                "metadata": {"row_number": row_num, "source_file": filename},
-                                "row": _row_to_dict(names, row, email_idx)
-                            })
-                            extraction_methods["column_mapping"] += 1
+                entries, kept = _lead_row_entries(row, row_num, names, email_idxs, column_mapping, filename)
+                kept_idxs |= kept
+                email_results.extend(entries)
+                extraction_methods["column_mapping"] += len(entries)
+            columns = [name for idx, name in enumerate(names) if idx not in email_idxs or idx in kept_idxs]
 
         # Method 2: full-scan fallback — second streaming pass
         if not email_results:
@@ -788,45 +814,14 @@ def _extract_emails_from_rows(rows: List[tuple], filename: str = "") -> Dict[str
 
     # Method 1: Extract using column mapping
     if column_mapping and 'email' in column_mapping:
-        email_idx = column_mapping['email']['index']
-        columns = [name for idx, name in enumerate(names) if idx != email_idx]
+        email_idxs = _email_column_indexes(names, column_mapping['email']['index'])
+        kept_idxs = set()
         for row_num, row in enumerate(rows[1:], start=2):  # Start at 2 (1 is header)
-            if email_idx < len(row) and row[email_idx]:
-                cell_str = str(row[email_idx]).strip()
-                if is_email_like(cell_str) and ' ' not in cell_str:
-                    email_lower = normalize_email(cell_str)
-                    # Reconstruct with metadata
-                    row_data = reconstruct_row_with_metadata(list(row), column_mapping, row_num, filename)
-                    if 'email' in row_data:
-                        email_results.append({
-                            "email": email_lower,
-                            "source": {
-                                "file": filename,
-                                "row": row_num,
-                                "column": column_mapping['email']['source'],
-                                "extraction_method": "column_mapping"
-                            },
-                            "confidence": column_mapping['email']['confidence'],
-                            "metadata": row_data.get('metadata', {}),
-                            "row": _row_to_dict(names, list(row), email_idx)
-                        })
-                        extraction_methods["column_mapping"] += 1
-                elif '@' in cell_str:
-                    extracted = extract_emails_by_at_symbol(cell_str)
-                    for email in extracted:
-                        email_results.append({
-                            "email": email,
-                            "source": {
-                                "file": filename,
-                                "row": row_num,
-                                "column": column_mapping['email']['source'],
-                                "extraction_method": "column_mapping"
-                            },
-                            "confidence": 80,
-                            "metadata": {"row_number": row_num, "source_file": filename},
-                            "row": _row_to_dict(names, list(row), email_idx)
-                        })
-                        extraction_methods["column_mapping"] += 1
+            entries, kept = _lead_row_entries(list(row), row_num, names, email_idxs, column_mapping, filename)
+            kept_idxs |= kept
+            email_results.extend(entries)
+            extraction_methods["column_mapping"] += len(entries)
+        columns = [name for idx, name in enumerate(names) if idx not in email_idxs or idx in kept_idxs]
 
     # Method 2: Full scan if no emails found
     if not email_results:

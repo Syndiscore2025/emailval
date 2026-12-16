@@ -1171,6 +1171,41 @@ class EnterpriseIntegrationContractTests(unittest.TestCase):
             ['info@acme.com', 'role_based', 'role', 'Front Desk', 'Acme LLC', '500000'],
         ])
 
+    def test_job_export_has_one_row_per_good_email_when_lead_has_several(self):
+        os.environ['API_AUTH_ENABLED'] = 'false'
+        tracker = EmailTracker(os.path.join(self.temp_dir.name, 'history.json'))
+        job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))
+        leads = (b'Business Name,Email,Owner Email,Revenue\n'
+                 b'Acme LLC,jane@acme.com;bad@gone-example.com,owner@acme.com,100\n'
+                 b'Beta Inc,bad2@gone-example.com,bob@beta.com,200\n'
+                 b'Gone Inc,bad3@gone-example.com,,300\n')
+
+        def fake_validate(email, include_smtp=False):
+            return {'email': email, 'valid': not email.endswith('@gone-example.com'), 'checks': {
+                'type': {'is_disposable': False, 'is_role_based': False, 'email_type': 'personal'}}}
+
+        with patch.object(app_module, 'get_tracker', return_value=tracker), \
+                patch.object(app_module, 'get_job_tracker', return_value=job_tracker), \
+                patch.object(app_module, 'validate_email_complete', side_effect=fake_validate), \
+                patch.object(app_module, 'dispatch_validation_job', side_effect=lambda func, **kwargs: func()):
+            client = app_module.app.test_client()
+            upload = client.post(
+                '/upload',
+                data={'files[]': (io.BytesIO(leads), 'leads.csv'), 'validate': 'true', 'include_smtp': 'false'},
+                content_type='multipart/form-data',
+            )
+            job_id = upload.get_json()['job_id']
+            response = client.get(f'/api/jobs/{job_id}/export')
+
+        self.assertEqual(upload.get_json()['total_emails_found'], 6)
+        rows = list(csv.reader(io.StringIO(response.get_data(as_text=True))))
+        self.assertEqual(rows, [
+            ['Email', 'Status', 'Type', 'Business Name', 'Revenue'],
+            ['jane@acme.com', 'valid', 'personal', 'Acme LLC', '100'],
+            ['owner@acme.com', 'valid', 'personal', 'Acme LLC', '100'],
+            ['bob@beta.com', 'valid', 'personal', 'Beta Inc', '200'],
+        ])
+
     def test_job_whose_worker_died_is_reported_as_failed_instead_of_running_forever(self):
         os.environ['API_AUTH_ENABLED'] = 'false'
         job_tracker = JobTracker(os.path.join(self.temp_dir.name, 'jobs.json'))

@@ -165,6 +165,27 @@ def test_ods_parsing():
     assert result['emails'][0]['row'] == {'Name': 'Jane', 'Column 2': '', 'Column 3': ''}
 
 
+def test_lead_with_multiple_emails_yields_one_entry_per_email():
+    """Every email of a lead is extracted: several email columns and several per cell."""
+    content = (
+        'Business,Email,Email 2,Owner Email,Email Opt Out,Revenue\n'
+        'Acme,a@acme.com;b@acme.com,c@acme.com,,No,100\n'
+        'Beta,"Dee <d@beta.com>, e@beta.com",,F@Beta.com,Yes,200\n'
+        'Gamma,,g@gamma.com,,No,300\n'
+    )
+
+    result = parse_csv(content, 'leads.csv')
+
+    assert [e['email'] for e in result['emails']] == [
+        'a@acme.com', 'b@acme.com', 'c@acme.com', 'd@beta.com', 'e@beta.com', 'f@beta.com', 'g@gamma.com']
+    assert result['columns'] == ['Business', 'Email Opt Out', 'Revenue']
+    by_email = {e['email']: e for e in result['emails']}
+    assert by_email['c@acme.com']['row'] == {'Business': 'Acme', 'Email Opt Out': 'No', 'Revenue': '100'}
+    assert by_email['f@beta.com']['row'] == {'Business': 'Beta', 'Email Opt Out': 'Yes', 'Revenue': '200'}
+    assert by_email['f@beta.com']['source']['column'] == 'Owner Email'
+    assert by_email['g@gamma.com']['row']['Business'] == 'Gamma'
+
+
 if __name__ == "__main__":
     test_csv_parsing()
     test_email_extraction()
